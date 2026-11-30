@@ -1,3 +1,9 @@
+import java.io.BufferedWriter;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -10,28 +16,80 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Capa SQLite compartida por los hilos; los métodos están sincronizados. */
+/** Capa SQLite compartida por los hilos y servicios; los métodos están sincronizados. */
 public final class BaseDatos implements AutoCloseable {
     private final Connection conexion;
+    private final Path ficheroAuditoria;
 
     public BaseDatos(String rutaBD) {
         try {
+            Path ruta = Paths.get(rutaBD);
+            Path padre = ruta.toAbsolutePath().getParent();
+            if (padre != null) Files.createDirectories(padre);
+
+            String auditEnv = System.getenv("WM_AUDIT_LOG_PATH");
+            this.ficheroAuditoria = Paths.get(auditEnv == null || auditEnv.trim().isEmpty()
+                    ? "logs/auditoria.log" : auditEnv.trim());
+            if (this.ficheroAuditoria.toAbsolutePath().getParent() != null) {
+                Files.createDirectories(this.ficheroAuditoria.toAbsolutePath().getParent());
+            }
+
             conexion = DriverManager.getConnection("jdbc:sqlite:" + rutaBD);
             try (Statement s = conexion.createStatement()) {
                 s.execute("PRAGMA busy_timeout=5000");
                 s.execute("PRAGMA journal_mode=WAL");
                 s.execute("PRAGMA foreign_keys=ON");
-                s.execute("CREATE TABLE IF NOT EXISTS WS (id_ws INTEGER PRIMARY KEY, ubicacion TEXT NOT NULL, ultima_conexion TEXT, estado TEXT NOT NULL DEFAULT 'DESCONECTADA', cant_agua REAL NOT NULL DEFAULT 0)");
+                s.execute("CREATE TABLE IF NOT EXISTS WS ("
+                        + "id_ws INTEGER PRIMARY KEY, "
+                        + "ubicacion TEXT NOT NULL, "
+                        + "ultima_conexion TEXT, "
+                        + "estado TEXT NOT NULL DEFAULT 'DESCONECTADA', "
+                        + "cant_agua REAL NOT NULL DEFAULT 0, "
+                        + "credencial_hash TEXT, "
+                        + "registrada INTEGER NOT NULL DEFAULT 0, "
+                        + "clave_simetrica TEXT, "
+                        + "clave_revocada INTEGER NOT NULL DEFAULT 0, "
+                        + "alerta_clima INTEGER NOT NULL DEFAULT 0, "
+                        + "motivo_clima TEXT)");
                 s.execute("CREATE TABLE IF NOT EXISTS Operario (id_operario INTEGER PRIMARY KEY, nombre TEXT NOT NULL)");
-                s.execute("CREATE TABLE IF NOT EXISTS SolicitudRiego (request_id TEXT PRIMARY KEY, operator_id INTEGER NOT NULL, ws_id INTEGER NOT NULL, duration_seconds INTEGER NOT NULL, status TEXT NOT NULL, terminal_event TEXT, terminal_sent INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)");
+                s.execute("CREATE TABLE IF NOT EXISTS SolicitudRiego ("
+                        + "request_id TEXT PRIMARY KEY, "
+                        + "operator_id INTEGER NOT NULL, "
+                        + "ws_id INTEGER NOT NULL, "
+                        + "duration_seconds INTEGER NOT NULL, "
+                        + "status TEXT NOT NULL, "
+                        + "terminal_event TEXT, "
+                        + "terminal_sent INTEGER NOT NULL DEFAULT 0, "
+                        + "created_at TEXT NOT NULL, "
+                        + "updated_at TEXT NOT NULL)");
+                s.execute("CREATE TABLE IF NOT EXISTS AlertaClima ("
+                        + "ciudad TEXT PRIMARY KEY, "
+                        + "alerta INTEGER NOT NULL DEFAULT 0, "
+                        + "motivo TEXT, "
+                        + "temperatura REAL, "
+                        + "lluvia INTEGER NOT NULL DEFAULT 0, "
+                        + "actualizado TEXT)");
+                s.execute("CREATE TABLE IF NOT EXISTS Auditoria ("
+                        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        + "fecha_hora TEXT NOT NULL, "
+                        + "actor TEXT NOT NULL, "
+                        + "ip_origen TEXT NOT NULL, "
+                        + "accion TEXT NOT NULL, "
+                        + "descripcion TEXT NOT NULL)");
             }
             asegurarColumna("WS", "ultima_conexion", "TEXT");
             asegurarColumna("WS", "estado", "TEXT NOT NULL DEFAULT 'DESCONECTADA'");
             asegurarColumna("WS", "cant_agua", "REAL NOT NULL DEFAULT 0");
+            asegurarColumna("WS", "credencial_hash", "TEXT");
+            asegurarColumna("WS", "registrada", "INTEGER NOT NULL DEFAULT 0");
+            asegurarColumna("WS", "clave_simetrica", "TEXT");
+            asegurarColumna("WS", "clave_revocada", "INTEGER NOT NULL DEFAULT 0");
+            asegurarColumna("WS", "alerta_clima", "INTEGER NOT NULL DEFAULT 0");
+            asegurarColumna("WS", "motivo_clima", "TEXT");
             asegurarColumna("SolicitudRiego", "terminal_event", "TEXT");
             asegurarColumna("SolicitudRiego", "terminal_sent", "INTEGER NOT NULL DEFAULT 0");
             System.out.println("Conectado con la base de datos SQLite: " + rutaBD);
-        } catch (SQLException e) {
+        } catch (Exception e) {
             throw new IllegalStateException("No se pudo abrir o preparar la base de datos SQLite: " + e.getMessage(), e);
         }
     }
@@ -71,6 +129,165 @@ public final class BaseDatos implements AutoCloseable {
         } catch (SQLException e) { System.err.println("Error buscando WS: " + e.getMessage()); return false; }
     }
 
+    public synchronized boolean estaRegistradaEnRegistry(int id) {
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "SELECT registrada, credencial_hash FROM WS WHERE id_ws=?")) {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return false;
+                String hash = rs.getString("credencial_hash");
+                return rs.getInt("registrada") == 1 && hash != null && !hash.trim().isEmpty();
+            }
+        } catch (SQLException e) {
+            System.err.println("Error comprobando registro en WM_Registry: " + e.getMessage());
+            return false;
+        }
+    }
+
+    public synchronized String obtenerCredencialHash(int id) {
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "SELECT credencial_hash FROM WS WHERE id_ws=? AND registrada=1")) {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return null;
+                String h = rs.getString("credencial_hash");
+                return h == null || h.trim().isEmpty() ? null : h.trim();
+            }
+        } catch (SQLException e) {
+            System.err.println("Error leyendo credencial_hash de WS: " + e.getMessage());
+            return null;
+        }
+    }
+
+    public synchronized boolean guardarClaveSimetrica(int id, String claveSimetrica) {
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "UPDATE WS SET clave_simetrica=?, clave_revocada=0, ultima_conexion=? WHERE id_ws=?")) {
+            ps.setString(1, claveSimetrica);
+            ps.setString(2, Instant.now().toString());
+            ps.setInt(3, id);
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            System.err.println("Error guardando clave simétrica de WS: " + e.getMessage());
+            return false;
+        }
+    }
+
+    public synchronized String obtenerClaveSimetrica(int id) {
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "SELECT clave_simetrica, clave_revocada FROM WS WHERE id_ws=?")) {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return null;
+                if (rs.getInt("clave_revocada") != 0) return null;
+                String k = rs.getString("clave_simetrica");
+                return k == null || k.trim().isEmpty() ? null : k.trim();
+            }
+        } catch (SQLException e) {
+            System.err.println("Error obteniendo clave simétrica de WS: " + e.getMessage());
+            return null;
+        }
+    }
+
+    public synchronized boolean revocarClaveSimetrica(int id) {
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "UPDATE WS SET clave_simetrica=NULL, clave_revocada=1, estado='FUERA_SERVICIO', ultima_conexion=? WHERE id_ws=?")) {
+            ps.setString(1, Instant.now().toString());
+            ps.setInt(2, id);
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            System.err.println("Error revocando clave simétrica de WS: " + e.getMessage());
+            return false;
+        }
+    }
+
+    public synchronized boolean actualizarEstadoAlertaClimaWS(int id, boolean alerta, String motivo) {
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "UPDATE WS SET alerta_clima=?, motivo_clima=? WHERE id_ws=?")) {
+            ps.setInt(1, alerta ? 1 : 0);
+            ps.setString(2, motivo);
+            ps.setInt(3, id);
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            System.err.println("Error actualizando alerta_clima en WS: " + e.getMessage());
+            return false;
+        }
+    }
+
+    public synchronized List<Map<String, Object>> listarAlertasClima() {
+        List<Map<String, Object>> items = new ArrayList<>();
+        try (Statement s = conexion.createStatement();
+             ResultSet rs = s.executeQuery(
+                     "SELECT ciudad, alerta, motivo, temperatura, lluvia, actualizado FROM AlertaClima ORDER BY ciudad")) {
+            while (rs.next()) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("ciudad", rs.getString("ciudad"));
+                m.put("alerta", rs.getInt("alerta") != 0);
+                m.put("motivo", rs.getString("motivo"));
+                m.put("temperatura", rs.getDouble("temperatura"));
+                m.put("lluvia", rs.getInt("lluvia") != 0);
+                m.put("actualizado", rs.getString("actualizado"));
+                items.add(m);
+            }
+        } catch (SQLException e) {
+            System.err.println("Error listando alertas climáticas: " + e.getMessage());
+        }
+        return items;
+    }
+
+    public synchronized void registrarAuditoria(String actor, String ipOrigen, String accion, String descripcion) {
+        String ahora = Instant.now().toString();
+        String quien = actor == null || actor.trim().isEmpty() ? "SISTEMA" : actor.trim();
+        String desde = ipOrigen == null || ipOrigen.trim().isEmpty() ? "local" : ipOrigen.trim();
+        String que = accion == null || accion.trim().isEmpty() ? "EVENTO" : accion.trim();
+        String detalle = descripcion == null ? "" : descripcion.trim();
+
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "INSERT INTO Auditoria(fecha_hora,actor,ip_origen,accion,descripcion) VALUES(?,?,?,?,?)")) {
+            ps.setString(1, ahora);
+            ps.setString(2, quien);
+            ps.setString(3, desde);
+            ps.setString(4, que);
+            ps.setString(5, detalle);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            System.err.println("Error guardando auditoría en SQLite: " + e.getMessage());
+        }
+
+        String linea = String.format("[%s] | QUIEN=%s | DESDE=%s | ACCION=%s | DETALLE=%s",
+                ahora, quien, desde, que, detalle);
+        System.out.println("[AUDITORIA] " + linea);
+        try (BufferedWriter w = Files.newBufferedWriter(ficheroAuditoria, StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
+            w.write(linea);
+            w.newLine();
+        } catch (Exception e) {
+            System.err.println("Error escribiendo fichero de auditoría: " + e.getMessage());
+        }
+    }
+
+    public synchronized List<Map<String, Object>> listarAuditoria(int limite) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        String sql = "SELECT id, fecha_hora, actor, ip_origen, accion, descripcion FROM Auditoria ORDER BY id DESC LIMIT ?";
+        try (PreparedStatement ps = conexion.prepareStatement(sql)) {
+            ps.setInt(1, Math.max(1, limite));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("id", rs.getInt("id"));
+                    m.put("fechaHora", rs.getString("fecha_hora"));
+                    m.put("actor", rs.getString("actor"));
+                    m.put("ipOrigen", rs.getString("ip_origen"));
+                    m.put("accion", rs.getString("accion"));
+                    m.put("descripcion", rs.getString("descripcion"));
+                    items.add(m);
+                }
+            }
+        } catch (SQLException e) {
+            System.err.println("Error listando auditoría: " + e.getMessage());
+        }
+        return items;
+    }
+
     public synchronized boolean buscarWS(int id) {
         Map<String, Object> ws = obtenerWS(id);
         if (ws == null) return false;
@@ -80,29 +297,50 @@ public final class BaseDatos implements AutoCloseable {
     }
 
     public synchronized Map<String, Object> obtenerWS(int id) {
-        try (PreparedStatement ps = conexion.prepareStatement("SELECT id_ws, ubicacion, ultima_conexion, estado, cant_agua FROM WS WHERE id_ws=?")) {
-            ps.setInt(1, id); try (ResultSet rs = ps.executeQuery()) {
+        String sql = "SELECT id_ws, ubicacion, ultima_conexion, estado, cant_agua, credencial_hash, "
+                + "registrada, clave_simetrica, clave_revocada, alerta_clima, motivo_clima FROM WS WHERE id_ws=?";
+        try (PreparedStatement ps = conexion.prepareStatement(sql)) {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) return null;
-                Map<String, Object> m = new LinkedHashMap<>();
-                m.put("wsId", rs.getInt("id_ws")); m.put("location", rs.getString("ubicacion"));
-                m.put("lastConnection", rs.getString("ultima_conexion")); m.put("state", rs.getString("estado"));
-                m.put("volumeLitres", rs.getDouble("cant_agua")); return m;
+                return mapearFilaWS(rs);
             }
-        } catch (SQLException e) { System.err.println("Error consultando WS: " + e.getMessage()); return null; }
+        } catch (SQLException e) {
+            System.err.println("Error consultando WS: " + e.getMessage());
+            return null;
+        }
     }
 
     public synchronized List<Map<String, Object>> listarWS() {
         List<Map<String, Object>> items = new ArrayList<>();
-        try (Statement s = conexion.createStatement(); ResultSet rs = s.executeQuery("SELECT id_ws, ubicacion, ultima_conexion, estado, cant_agua FROM WS ORDER BY id_ws")) {
+        String sql = "SELECT id_ws, ubicacion, ultima_conexion, estado, cant_agua, credencial_hash, "
+                + "registrada, clave_simetrica, clave_revocada, alerta_clima, motivo_clima FROM WS ORDER BY id_ws";
+        try (Statement s = conexion.createStatement(); ResultSet rs = s.executeQuery(sql)) {
             while (rs.next()) {
-                Map<String, Object> m = new LinkedHashMap<>();
-                m.put("wsId", rs.getInt("id_ws")); m.put("location", rs.getString("ubicacion"));
-                m.put("lastConnection", rs.getString("ultima_conexion")); m.put("state", rs.getString("estado"));
-                m.put("volumeLitres", rs.getDouble("cant_agua"));
-                String st = rs.getString("estado"); m.put("available", "ACTIVADA".equalsIgnoreCase(st)); items.add(m);
+                items.add(mapearFilaWS(rs));
             }
-        } catch (SQLException e) { System.err.println("Error listando WS: " + e.getMessage()); }
+        } catch (SQLException e) {
+            System.err.println("Error listando WS: " + e.getMessage());
+        }
         return items;
+    }
+
+    private static Map<String, Object> mapearFilaWS(ResultSet rs) throws SQLException {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("wsId", rs.getInt("id_ws"));
+        m.put("location", rs.getString("ubicacion"));
+        m.put("lastConnection", rs.getString("ultima_conexion"));
+        String st = rs.getString("estado");
+        m.put("state", st);
+        m.put("volumeLitres", rs.getDouble("cant_agua"));
+        m.put("available", "ACTIVADA".equalsIgnoreCase(st));
+        m.put("registrada", rs.getInt("registrada") == 1);
+        m.put("credencialHash", rs.getString("credencial_hash"));
+        m.put("claveSimetrica", rs.getString("clave_simetrica"));
+        m.put("claveRevocada", rs.getInt("clave_revocada") == 1);
+        m.put("alertaClima", rs.getInt("alerta_clima") == 1);
+        m.put("motivoClima", rs.getString("motivo_clima"));
+        return m;
     }
 
     public synchronized List<Map<String, Object>> listarWSDisponibles() {

@@ -9,6 +9,7 @@ import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
@@ -26,22 +27,26 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 
 /**
- * WM_Registry: API REST segura para el alta, baja y autenticacion de Watering Stations.
+ * WM_Registry: API REST segura (HTTPS/TLS) para el alta, baja y autenticación de Watering Stations.
  *
  * Endpoints:
- *   PUT    /api/registry/ws/{id}                Alta/renovacion de credenciales
- *   GET    /api/registry/ws/{id}                Consulta del registro
- *   POST   /api/registry/ws/{id}/authenticate   Verifica las credenciales
- *   DELETE /api/registry/ws/{id}                Baja logica de la WS
+ *   GET    /api/registry/ws                     Listado de WS en el registro
+ *   PUT    /api/registry/ws/{id}                Alta / renovación de credenciales
+ *   GET    /api/registry/ws/{id}                Consulta del registro de una WS
+ *   POST   /api/registry/ws/{id}/authenticate   Verifica las credenciales de una WS
+ *   DELETE /api/registry/ws/{id}                Baja lógica de la WS e invalidación de claves
  *
- * La tabla WS se comparte con WM_Central. El token se devuelve una sola vez al dar de
- * alta la estacion; en SQLite solo se guarda su SHA-256, nunca el token en claro.
+ * La tabla WS se comparte con WM_Central y WM_API_Central. El token (credencial) se devuelve
+ * una sola vez durante el alta por el canal cifrado HTTPS; en SQLite solo se almacena su
+ * hash SHA-256 (credencial_hash), nunca la credencial en claro.
  */
 public final class WM_Registry {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -55,6 +60,7 @@ public final class WM_Registry {
     private WM_Registry(String host, int port, String dbPath, String keyStorePath, char[] keyStorePassword)
             throws Exception {
         this.store = new RegistryStore(dbPath);
+        asegurarKeystoreAutofirmado(keyStorePath, keyStorePassword);
         SSLContext sslContext = crearContextoSSL(keyStorePath, keyStorePassword);
         this.server = HttpsServer.create(new InetSocketAddress(host, port), 0);
         this.server.setHttpsConfigurator(new HttpsConfigurator(sslContext) {
@@ -71,22 +77,21 @@ public final class WM_Registry {
 
     public static void main(String[] args) {
         String host = env("WM_REGISTRY_HOST", "0.0.0.0");
-        int port = envInt("WM_REGISTRY_PORT", 8443);
-        String dbPath = env("WM_DB_PATH", "database/watermanagement.db");
-        String keyStorePath = env("WM_REGISTRY_KEYSTORE", "secrets/registry.p12");
-        String password = env("WM_REGISTRY_KEYSTORE_PASSWORD", "");
-
-        if (password.isEmpty()) {
-            System.err.println("Falta WM_REGISTRY_KEYSTORE_PASSWORD. No se inicia Registry sin HTTPS configurado.");
-            System.exit(2);
-        }
+        int port = args.length >= 1 ? parsePort(args[0], 8443) : envInt("WM_REGISTRY_PORT", 8443);
+        String dbPath = args.length >= 2 ? args[1].trim() : env("WM_DB_PATH", buscarRutaBaseDatos());
+        String keyStorePath = args.length >= 3 ? args[2].trim() : env("WM_REGISTRY_KEYSTORE", "secrets/registry.p12");
+        String password = args.length >= 4 ? args[3].trim() : env("WM_REGISTRY_KEYSTORE_PASSWORD", "wm-registry-2026");
 
         try {
             WM_Registry registry = new WM_Registry(host, port, dbPath, keyStorePath, password.toCharArray());
             Runtime.getRuntime().addShutdownHook(new Thread(registry::stop, "wm-registry-shutdown"));
             registry.start();
-            System.out.println("WM_Registry escuchando por HTTPS en " + host + ":" + port);
-            System.out.println("SQLite compartida: " + dbPath);
+            System.out.println("====================================================");
+            System.out.println("WM_Registry escuchando por HTTPS en https://" + host + ":" + port);
+            System.out.println("SQLite compartida : " + dbPath);
+            System.out.println("Keystore PKCS12   : " + Paths.get(keyStorePath).toAbsolutePath());
+            System.out.println("Endpoints         : PUT/GET/DELETE /api/registry/ws/{id} | POST /api/registry/ws/{id}/authenticate");
+            System.out.println("====================================================");
         } catch (Exception e) {
             System.err.println("No se pudo iniciar WM_Registry: " + e.getMessage());
             e.printStackTrace(System.err);
@@ -99,6 +104,53 @@ public final class WM_Registry {
     private void stop() {
         server.stop(1);
         store.close();
+    }
+
+    /**
+     * Si el keystore PKCS12 no existe o no se puede abrir con la contraseña actual,
+     * genera automáticamente un certificado autofirmado RSA con keytool.
+     */
+    private static void asegurarKeystoreAutofirmado(String ruta, char[] password) throws Exception {
+        Path path = Paths.get(ruta).toAbsolutePath().normalize();
+        if (Files.isRegularFile(path)) {
+            try (InputStream in = Files.newInputStream(path)) {
+                KeyStore ks = KeyStore.getInstance("PKCS12");
+                ks.load(in, password);
+                return;
+            } catch (Exception e) {
+                System.out.println("Regenerando keystore HTTPS autofirmado en " + path + " (" + e.getMessage() + ")");
+                Files.deleteIfExists(path);
+            }
+        }
+        Path parent = path.getParent();
+        if (parent != null) Files.createDirectories(parent);
+
+        String keytool = Paths.get(System.getProperty("java.home"), "bin",
+                System.getProperty("os.name", "").toLowerCase().contains("win") ? "keytool.exe" : "keytool").toString();
+        if (!new File(keytool).exists()) keytool = "keytool";
+
+        ProcessBuilder pb = new ProcessBuilder(
+                keytool, "-genkeypair",
+                "-alias", "wm-registry",
+                "-keyalg", "RSA",
+                "-keysize", "2048",
+                "-storetype", "PKCS12",
+                "-keystore", path.toString(),
+                "-storepass", new String(password),
+                "-keypass", new String(password),
+                "-validity", "3650",
+                "-dname", "CN=wm-registry, OU=SD, O=WaterManagement, L=Alicante, C=ES",
+                "-ext", "SAN=ip:127.0.0.1,dns:localhost"
+        );
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        byte[] salida = p.getInputStream().readAllBytes();
+        int code = p.waitFor();
+        if (code != 0 || !Files.isRegularFile(path)) {
+            throw new IllegalStateException("keytool falló al generar el keystore (" + code + "): "
+                    + new String(salida, StandardCharsets.UTF_8));
+        }
+        System.out.println("Keystore HTTPS autofirmado generado correctamente: " + path);
     }
 
     private static SSLContext crearContextoSSL(String ruta, char[] password) throws Exception {
@@ -124,13 +176,28 @@ public final class WM_Registry {
 
         @Override
         public void handle(HttpExchange exchange) throws IOException {
+            String remoteIp = exchange.getRemoteAddress() != null && exchange.getRemoteAddress().getAddress() != null
+                    ? exchange.getRemoteAddress().getAddress().getHostAddress()
+                    : String.valueOf(exchange.getRemoteAddress());
             try {
+                cors(exchange);
                 String method = exchange.getRequestMethod().toUpperCase();
+                if ("OPTIONS".equals(method)) {
+                    exchange.sendResponseHeaders(204, -1);
+                    return;
+                }
+
                 String[] parts = exchange.getRequestURI().getPath().split("/");
-                // /api/registry/ws/{id} o /api/registry/ws/{id}/authenticate
-                if (parts.length < 5 || !"api".equals(parts[1]) || !"registry".equals(parts[2])
+                // /api/registry/ws  o  /api/registry/ws/{id}  o  /api/registry/ws/{id}/authenticate
+                if (parts.length < 4 || !"api".equals(parts[1]) || !"registry".equals(parts[2])
                         || !"ws".equals(parts[3])) {
                     send(exchange, 404, error("Ruta no encontrada"));
+                    return;
+                }
+
+                if (parts.length == 4) {
+                    if (!"GET".equals(method)) { methodNotAllowed(exchange, "GET"); return; }
+                    send(exchange, 200, store.listar());
                     return;
                 }
 
@@ -154,6 +221,9 @@ public final class WM_Registry {
                         return;
                     }
                     boolean valid = store.autenticar(wsId, credential);
+                    store.auditar("WS " + wsId, remoteIp,
+                            valid ? "AUTENTICACION_REGISTRY_OK" : "AUTENTICACION_REGISTRY_FALLIDA",
+                            valid ? "Credencial verificada en WM_Registry." : "Credencial inválida o WS no dada de alta.");
                     Map<String, Object> response = new LinkedHashMap<>();
                     response.put("authenticated", valid);
                     response.put("wsId", wsId);
@@ -165,16 +235,21 @@ public final class WM_Registry {
                     Map<String, Object> body = readJson(exchange);
                     String location = stringValue(body.get("location"));
                     if (location == null || location.trim().isEmpty() || location.length() > 200) {
-                        send(exchange, 400, error("location es obligatorio y debe tener como maximo 200 caracteres"));
+                        send(exchange, 400, error("location es obligatorio y debe tener como máximo 200 caracteres"));
                         return;
                     }
                     String credential = generarCredencial();
-                    store.registrar(wsId, location.trim(), hash(credential));
+                    String credentialHash = hash(credential);
+                    store.registrar(wsId, location.trim(), credentialHash);
+                    store.auditar("WS " + wsId, remoteIp, "ALTA_WS_REGISTRY",
+                            "Estación registrada en WM_Registry con ubicación '" + location.trim() + "' y credencial emitida.");
+                    System.out.println("[WM_Registry] Alta WS " + wsId + " (" + location.trim() + ") desde " + remoteIp);
                     Map<String, Object> response = new LinkedHashMap<>();
                     response.put("registered", true);
                     response.put("wsId", wsId);
                     response.put("location", location.trim());
                     response.put("credential", credential);
+                    response.put("credentialHash", credentialHash);
                     response.put("message", "Guarde esta credencial: solo se devuelve durante el alta");
                     send(exchange, 201, response);
                     return;
@@ -190,6 +265,9 @@ public final class WM_Registry {
                 if ("DELETE".equals(method)) {
                     boolean removed = store.darDeBaja(wsId);
                     if (!removed) { send(exchange, 404, error("WS no encontrada")); return; }
+                    store.auditar("WS " + wsId, remoteIp, "BAJA_WS_REGISTRY",
+                            "Estación dada de baja en WM_Registry; credenciales y clave simétrica invalidadas.");
+                    System.out.println("[WM_Registry] Baja WS " + wsId + " desde " + remoteIp);
                     Map<String, Object> response = new LinkedHashMap<>();
                     response.put("registered", false);
                     response.put("wsId", wsId);
@@ -209,11 +287,17 @@ public final class WM_Registry {
             }
         }
 
+        private static void cors(HttpExchange exchange) {
+            exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+            exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, OPTIONS");
+            exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
+        }
+
         private static Map<String, Object> readJson(HttpExchange exchange) throws IOException {
             byte[] bytes = readLimited(exchange.getRequestBody(), MAX_BODY_BYTES);
             if (bytes.length == 0) throw new IllegalArgumentException("El cuerpo JSON es obligatorio");
             try { return JSON.readValue(bytes, MAP_TYPE); }
-            catch (Exception e) { throw new IllegalArgumentException("JSON no valido"); }
+            catch (Exception e) { throw new IllegalArgumentException("JSON no válido"); }
         }
 
         private static byte[] readLimited(InputStream in, int max) throws IOException {
@@ -233,7 +317,7 @@ public final class WM_Registry {
 
         private static void methodNotAllowed(HttpExchange exchange, String allowed) throws IOException {
             exchange.getResponseHeaders().set("Allow", allowed);
-            send(exchange, 405, error("Metodo no permitido"));
+            send(exchange, 405, error("Método no permitido"));
         }
 
         private static Map<String, Object> error(String message) {
@@ -251,7 +335,7 @@ public final class WM_Registry {
         }
     }
 
-    /** Acceso SQLite sincronizado porque se comparte una unica conexion entre peticiones. */
+    /** Acceso SQLite sincronizado porque se comparte una única conexión entre peticiones. */
     private static final class RegistryStore {
         private final Connection connection;
 
@@ -264,10 +348,32 @@ public final class WM_Registry {
                 st.execute("PRAGMA busy_timeout=5000");
                 st.execute("PRAGMA journal_mode=WAL");
                 st.execute("PRAGMA foreign_keys=ON");
-                st.execute("CREATE TABLE IF NOT EXISTS WS (id_ws INTEGER PRIMARY KEY, ubicacion TEXT NOT NULL, ultima_conexion TEXT, estado TEXT NOT NULL DEFAULT 'DESCONECTADA', cant_agua REAL NOT NULL DEFAULT 0, credencial_hash TEXT, registrada INTEGER NOT NULL DEFAULT 0)");
+                st.execute("CREATE TABLE IF NOT EXISTS WS ("
+                        + "id_ws INTEGER PRIMARY KEY, "
+                        + "ubicacion TEXT NOT NULL, "
+                        + "ultima_conexion TEXT, "
+                        + "estado TEXT NOT NULL DEFAULT 'DESCONECTADA', "
+                        + "cant_agua REAL NOT NULL DEFAULT 0, "
+                        + "credencial_hash TEXT, "
+                        + "registrada INTEGER NOT NULL DEFAULT 0, "
+                        + "clave_simetrica TEXT, "
+                        + "clave_revocada INTEGER NOT NULL DEFAULT 0, "
+                        + "alerta_clima INTEGER NOT NULL DEFAULT 0, "
+                        + "motivo_clima TEXT)");
+                st.execute("CREATE TABLE IF NOT EXISTS Auditoria ("
+                        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        + "fecha_hora TEXT NOT NULL, "
+                        + "actor TEXT NOT NULL, "
+                        + "ip_origen TEXT NOT NULL, "
+                        + "accion TEXT NOT NULL, "
+                        + "descripcion TEXT NOT NULL)");
             }
             ensureColumn("credencial_hash", "TEXT");
             ensureColumn("registrada", "INTEGER NOT NULL DEFAULT 0");
+            ensureColumn("clave_simetrica", "TEXT");
+            ensureColumn("clave_revocada", "INTEGER NOT NULL DEFAULT 0");
+            ensureColumn("alerta_clima", "INTEGER NOT NULL DEFAULT 0");
+            ensureColumn("motivo_clima", "TEXT");
         }
 
         private void ensureColumn(String name, String definition) throws SQLException {
@@ -282,13 +388,16 @@ public final class WM_Registry {
 
         synchronized void registrar(int id, String location, String credentialHash) throws SQLException {
             String now = Instant.now().toString();
-            String sql = "INSERT INTO WS(id_ws,ubicacion,ultima_conexion,estado,cant_agua,credencial_hash,registrada) "
-                    + "VALUES(?,?,?,'DESCONECTADA',0,?,1) "
+            String sql = "INSERT INTO WS(id_ws,ubicacion,ultima_conexion,estado,cant_agua,credencial_hash,registrada,clave_simetrica,clave_revocada) "
+                    + "VALUES(?,?,?,'DESCONECTADA',0,?,1,NULL,0) "
                     + "ON CONFLICT(id_ws) DO UPDATE SET ubicacion=excluded.ubicacion, "
                     + "ultima_conexion=excluded.ultima_conexion, credencial_hash=excluded.credencial_hash, "
-                    + "registrada=1, estado='DESCONECTADA'";
+                    + "registrada=1, clave_simetrica=NULL, clave_revocada=0, estado='DESCONECTADA'";
             try (PreparedStatement ps = connection.prepareStatement(sql)) {
-                ps.setInt(1, id); ps.setString(2, location); ps.setString(3, now); ps.setString(4, credentialHash);
+                ps.setInt(1, id);
+                ps.setString(2, location);
+                ps.setString(3, now);
+                ps.setString(4, credentialHash);
                 ps.executeUpdate();
             }
         }
@@ -308,7 +417,7 @@ public final class WM_Registry {
 
         synchronized Map<String, Object> consultar(int id) throws SQLException {
             try (PreparedStatement ps = connection.prepareStatement(
-                    "SELECT id_ws,ubicacion,estado,registrada,ultima_conexion FROM WS WHERE id_ws=?")) {
+                    "SELECT id_ws,ubicacion,estado,registrada,ultima_conexion,clave_revocada FROM WS WHERE id_ws=?")) {
                 ps.setInt(1, id);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (!rs.next()) return null;
@@ -317,17 +426,51 @@ public final class WM_Registry {
                     response.put("location", rs.getString("ubicacion"));
                     response.put("state", rs.getString("estado"));
                     response.put("registered", rs.getInt("registrada") == 1);
+                    response.put("keyRevoked", rs.getInt("clave_revocada") == 1);
                     response.put("lastConnection", rs.getString("ultima_conexion"));
                     return response;
                 }
             }
         }
 
+        synchronized List<Map<String, Object>> listar() throws SQLException {
+            List<Map<String, Object>> list = new ArrayList<>();
+            try (Statement st = connection.createStatement();
+                 ResultSet rs = st.executeQuery(
+                         "SELECT id_ws,ubicacion,estado,registrada,ultima_conexion,clave_revocada FROM WS ORDER BY id_ws")) {
+                while (rs.next()) {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("wsId", rs.getInt("id_ws"));
+                    item.put("location", rs.getString("ubicacion"));
+                    item.put("state", rs.getString("estado"));
+                    item.put("registered", rs.getInt("registrada") == 1);
+                    item.put("keyRevoked", rs.getInt("clave_revocada") == 1);
+                    item.put("lastConnection", rs.getString("ultima_conexion"));
+                    list.add(item);
+                }
+            }
+            return list;
+        }
+
         synchronized boolean darDeBaja(int id) throws SQLException {
             try (PreparedStatement ps = connection.prepareStatement(
-                    "UPDATE WS SET registrada=0, credencial_hash=NULL, estado='DESCONECTADA' WHERE id_ws=?")) {
+                    "UPDATE WS SET registrada=0, credencial_hash=NULL, clave_simetrica=NULL, clave_revocada=0, estado='DESCONECTADA' WHERE id_ws=?")) {
                 ps.setInt(1, id);
                 return ps.executeUpdate() > 0;
+            }
+        }
+
+        synchronized void auditar(String actor, String ipOrigen, String accion, String descripcion) {
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "INSERT INTO Auditoria(fecha_hora,actor,ip_origen,accion,descripcion) VALUES(?,?,?,?,?)")) {
+                ps.setString(1, Instant.now().toString());
+                ps.setString(2, actor);
+                ps.setString(3, ipOrigen == null ? "-" : ipOrigen);
+                ps.setString(4, accion);
+                ps.setString(5, descripcion);
+                ps.executeUpdate();
+            } catch (SQLException e) {
+                System.err.println("Error registrando auditoría en WM_Registry: " + e.getMessage());
             }
         }
 
@@ -359,5 +502,22 @@ public final class WM_Registry {
     private static int envInt(String name, int fallback) {
         try { return Integer.parseInt(env(name, Integer.toString(fallback))); }
         catch (NumberFormatException e) { return fallback; }
+    }
+
+    private static int parsePort(String s, int fallback) {
+        try { return Integer.parseInt(s.trim()); }
+        catch (NumberFormatException e) { return fallback; }
+    }
+
+    private static String buscarRutaBaseDatos() {
+        String[] candidatas = {
+                "database/watermanagement.db",
+                "../database/watermanagement.db",
+                "../../database/watermanagement.db"
+        };
+        for (String candidata : candidatas) {
+            if (Files.isRegularFile(Paths.get(candidata))) return candidata;
+        }
+        return candidatas[0];
     }
 }

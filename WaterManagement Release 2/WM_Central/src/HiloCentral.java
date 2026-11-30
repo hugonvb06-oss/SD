@@ -11,13 +11,26 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
-/** Atiende una conexión persistente de monitor WS. Un hilo por estación conectada. */
+/**
+ * Atiende una conexión persistente de monitor WS. Un hilo por estación conectada.
+ *
+ * Release 2:
+ *  - Verifica durante el saludo HELLO que la WS esté dada de alta en WM_Registry y que
+ *    su credencial sea válida (el payload de identificación viaja cifrado con la clave
+ *    derivada del hash SHA-256 de la credencial, sin exponer datos en claro).
+ *  - Si la autenticación tiene éxito, WM_Central genera una clave simétrica AES-256
+ *    ÚNICA para esa WS, la devuelve cifrada en HELLO_OK y a partir de ese instante
+ *    todas las tramas STATUS y ACK#STATUS#OK#CMD#... se cifran con AES-256-GCM.
+ *  - Si WM_Central revoca/restaura la clave de la WS, responde KEY_REVOKED y cierra
+ *    la sesión hasta que el monitor realice una nueva autenticación.
+ */
 public final class HiloCentral extends Thread {
     private final Socket socket;
     private final CentralService central;
     private volatile int idWs = -1;
     private volatile boolean registrada;
     private volatile boolean cerrada;
+    private volatile String claveSimetrica;
     private InputStream entrada;
     private OutputStream salida;
 
@@ -49,18 +62,54 @@ public final class HiloCentral extends Thread {
             enviarRespuestaYEsperarAck(respuestaSaludo);
             if (!registrada) throw new IOException("La WS no pudo registrarse/autenticarse: " + respuestaSaludo);
 
-            System.out.println("WS " + idWs + " autenticada; sesión persistente establecida.");
+            System.out.println("WS " + idWs + " autenticada con cifrado simétrico AES-256-GCM; sesión establecida.");
             while (!cerrada && !socket.isClosed()) {
-                String mensaje = recibirTramaCliente();
-                if (mensaje == null) break; // EOT del monitor
+                String tramaCliente = recibirTramaCliente();
+                if (tramaCliente == null) break; // EOT del monitor
+
+                // Si la clave ha sido revocada desde WM_Central ("Restaurar claves"),
+                // se notifica al monitor y se cierra la sesión.
+                if (central.estaClaveRevocada(idWs) || claveSimetrica == null) {
+                    String aviso = "ACK#STATUS#KO#KEY_REVOKED";
+                    try {
+                        enviarRespuestaYEsperarAck(claveSimetrica != null
+                                ? WireProtocol.cifrar(aviso, claveSimetrica) : aviso);
+                    } catch (Exception ignorada) { }
+                    cerrarDesdeReemplazo();
+                    break;
+                }
+
+                String mensaje;
+                if (WireProtocol.esTramaCifrada(tramaCliente)) {
+                    try {
+                        mensaje = WireProtocol.descifrar(tramaCliente, claveSimetrica);
+                    } catch (IOException e) {
+                        central.auditar("WS " + idWs, direccionRemota(), "ERROR_CIFRADO_WS",
+                                "No se pudo descifrar trama de WS " + idWs + ": " + e.getMessage());
+                        enviarRespuestaYEsperarAck("ACK#STATUS#KO#KEY_INVALID");
+                        break;
+                    }
+                } else {
+                    central.auditar("WS " + idWs, direccionRemota(), "TRAMA_SIN_CIFRAR_RECHAZADA",
+                            "Se rechazó una trama en claro de WS " + idWs + " (se exige cifrado simétrico).");
+                    enviarRespuestaYEsperarAck(WireProtocol.cifrar("ACK#STATUS#KO#ENCRYPTION_REQUIRED", claveSimetrica));
+                    continue;
+                }
+
                 String respuesta = procesarMensaje(mensaje);
+                if (central.estaClaveRevocada(idWs)) {
+                    String aviso = WireProtocol.cifrar("ACK#STATUS#KO#KEY_REVOKED", claveSimetrica);
+                    enviarRespuestaYEsperarAck(aviso);
+                    cerrarDesdeReemplazo();
+                    break;
+                }
+
                 List<String> comandos = central.tomarComandos(idWs);
                 String respuestaFinal = adjuntarComandos(respuesta, comandos);
+                String respuestaCifrada = WireProtocol.cifrar(respuestaFinal, claveSimetrica);
                 try {
-                    enviarRespuestaYEsperarAck(respuestaFinal);
+                    enviarRespuestaYEsperarAck(respuestaCifrada);
                 } catch (IOException e) {
-                    // Las órdenes no llegaron a confirmarse: se reencolan para la
-                    // siguiente sesión en lugar de perderse.
                     central.reencolarComandos(idWs, comandos);
                     throw e;
                 }
@@ -123,27 +172,126 @@ public final class HiloCentral extends Thread {
         return sb.toString();
     }
 
+    /**
+     * Formatos admitidos para HELLO en Release 2:
+     *  1) Cifrado extremo a extremo con la credencial del Registry (recomendado):
+     *     HELLO#<idWs>#ENC#<iv>#<ciphertext>
+     *     donde el texto plano descifrado con claveDesdeHexSha256(credencial_hash) es:
+     *     AUTH#<idWs>#<ubicacion_codificada>#<caudal>
+     *  2) Con credencial explícita:
+     *     HELLO#<idWs>#<ubicacion_codificada>#<caudal>#<credencial>
+     */
     private String procesarSaludo(String mensaje) {
         String[] h = mensaje.split("#", -1);
-        if (h.length != 4 || !"HELLO".equals(h[0])) {
-            return "HELLO_OK#KO#Se esperaba HELLO#id#ubicacion_codificada#caudal";
+        if (h.length < 3 || !"HELLO".equals(h[0])) {
+            central.auditar("WS ?", direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "Saludo HELLO mal formado desde " + direccionRemota());
+            return "HELLO_OK#KO#Formato HELLO inválido";
         }
         idWs = entero(h[1], -1);
-        String ubicacion;
-        try { ubicacion = URLDecoder.decode(h[2], StandardCharsets.UTF_8.name()); }
-        catch (Exception e) { ubicacion = h[2]; }
-        double caudalNominal = decimal(h[3], -1);
-        if (idWs <= 0 || ubicacion.trim().isEmpty() || caudalNominal <= 0) {
-            return "HELLO_OK#KO#ID, ubicación o caudal inválidos";
+        if (idWs <= 0) {
+            central.auditar("WS ?", direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "ID de WS inválido en HELLO desde " + direccionRemota());
+            return "HELLO_OK#KO#ID de WS inválido";
         }
+
         if (!central.puedeRegistrar(idWs)) {
-            return "HELLO_OK#KO#WS no registrada en CENTRAL";
+            central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "WS " + idWs + " no permitida por lista blanca WM_WS_ALLOWED_IDS.");
+            return "HELLO_OK#KO#WS no autorizada en CENTRAL";
         }
-        if (!central.registrarEstacion(idWs, ubicacion, caudalNominal, this)) {
+
+        String credencialHash = central.obtenerCredencialHashRegistry(idWs);
+        if (credencialHash == null) {
+            central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "Denegada: la WS " + idWs + " no se ha dado de alta previamente en WM_Registry.");
+            return "HELLO_OK#KO#WS_NO_REGISTRADA_EN_REGISTRY";
+        }
+
+        String claveCredencial;
+        try {
+            claveCredencial = WireProtocol.claveDesdeHexSha256(credencialHash);
+        } catch (IOException e) {
+            central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "Hash de credencial corrupto en BD para WS " + idWs);
+            return "HELLO_OK#KO#ERROR_CREDENCIAL_BD";
+        }
+
+        String ubicacion;
+        double caudalNominal;
+
+        if (h.length == 5 && "ENC".equals(h[2])) {
+            String tramaCifrada = "ENC#" + h[3] + "#" + h[4];
+            String plano;
+            try {
+                plano = WireProtocol.descifrar(tramaCifrada, claveCredencial);
+            } catch (IOException e) {
+                central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                        "Credencial inválida al descifrar saludo HELLO de WS " + idWs);
+                return "HELLO_OK#KO#CREDENCIAL_INVALIDA";
+            }
+            String[] p = plano.split("#", -1);
+            if (p.length < 4 || !"AUTH".equals(p[0]) || entero(p[1], -1) != idWs) {
+                central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                        "Payload AUTH interno no coincide con WS " + idWs);
+                return "HELLO_OK#KO#PAYLOAD_AUTH_INVALIDO";
+            }
+            try { ubicacion = URLDecoder.decode(p[2], StandardCharsets.UTF_8.name()); }
+            catch (Exception e) { ubicacion = p[2]; }
+            caudalNominal = decimal(p[3], -1);
+        } else if (h.length >= 5) {
+            try { ubicacion = URLDecoder.decode(h[2], StandardCharsets.UTF_8.name()); }
+            catch (Exception e) { ubicacion = h[2]; }
+            caudalNominal = decimal(h[3], -1);
+            String credencialRecibida = h[4].trim();
+            if (credencialRecibida.isEmpty()) {
+                central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                        "La WS " + idWs + " no envió credencial de WM_Registry.");
+                return "HELLO_OK#KO#FALTA_CREDENCIAL_REGISTRY";
+            }
+            try {
+                String hashRecibido = credencialRecibida.length() == 64 && credencialRecibida.matches("[0-9a-fA-F]+")
+                        ? credencialRecibida.toLowerCase()
+                        : WireProtocol.sha256Hex(credencialRecibida);
+                if (!credencialHash.equalsIgnoreCase(hashRecibido)) {
+                    central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                            "Credencial de WM_Registry incorrecta para WS " + idWs);
+                    return "HELLO_OK#KO#CREDENCIAL_INVALIDA";
+                }
+            } catch (IOException e) {
+                return "HELLO_OK#KO#ERROR_VALIDANDO_CREDENCIAL";
+            }
+        } else {
+            central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "Saludo HELLO sin credenciales de WM_Registry para WS " + idWs);
+            return "HELLO_OK#KO#WS_NO_AUTENTICADA_REQUIERE_REGISTRY";
+        }
+
+        if (ubicacion == null || ubicacion.trim().isEmpty() || caudalNominal <= 0) {
+            central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "Ubicación o caudal inválidos en HELLO de WS " + idWs);
+            return "HELLO_OK#KO#Ubicación o caudal inválidos";
+        }
+
+        String nuevaClaveSimetrica = central.autenticarEstacion(idWs, ubicacion.trim(), caudalNominal, this);
+        if (nuevaClaveSimetrica == null) {
+            central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "No se pudo registrar la sesión de WS " + idWs + " en SQLite.");
             return "HELLO_OK#KO#No se pudo registrar la estación en SQLite";
         }
-        registrada = true;
-        return "HELLO_OK#OK#WS_" + idWs + "_REGISTRADA";
+
+        String claveCifrada;
+        try {
+            claveCifrada = WireProtocol.cifrar(nuevaClaveSimetrica, claveCredencial);
+        } catch (IOException e) {
+            return "HELLO_OK#KO#Error cifrando clave simétrica";
+        }
+
+        this.claveSimetrica = nuevaClaveSimetrica;
+        this.registrada = true;
+        central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_EXITOSA",
+                "WS " + idWs + " (" + ubicacion.trim() + ") autenticada; clave simétrica única AES-256 entregada.");
+        return "HELLO_OK#OK#WS_" + idWs + "_REGISTRADA#" + claveCifrada;
     }
 
     private String procesarMensaje(String mensaje) {
@@ -164,7 +312,14 @@ public final class HiloCentral extends Thread {
     }
 
     public boolean sesionAbierta() { return !cerrada && socket.isConnected() && !socket.isClosed(); }
-    public String direccionRemota() { SocketAddress direccion = socket.getRemoteSocketAddress(); return String.valueOf(direccion); }
+
+    public String direccionRemota() {
+        if (socket.getInetAddress() != null) {
+            return socket.getInetAddress().getHostAddress() + ":" + socket.getPort();
+        }
+        SocketAddress direccion = socket.getRemoteSocketAddress();
+        return String.valueOf(direccion);
+    }
 
     public void cerrarDesdeReemplazo() {
         cerrada = true;
