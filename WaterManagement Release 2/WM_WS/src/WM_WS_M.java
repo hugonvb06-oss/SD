@@ -1,3 +1,8 @@
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+import javax.swing.SwingUtilities;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
@@ -7,43 +12,43 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.util.Locale;
+import java.util.Properties;
 import java.util.Scanner;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import javax.swing.SwingUtilities;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * WM_WS_M - Monitor de una estación WS.
+ * WM_WS_M - Monitor de una estación WS (Release 2).
  *
  * Responsabilidades:
- *  - Autenticarse contra WM_Central mediante ENQ + HELLO y aceptar/rechazar el registro.
- *  - Mantener una sesión persistente con WM_Central y enviar cada segundo el estado
- *    y la telemetría de la estación (protocolo STX/DATA/ETX/LRC).
- *  - Escuchar a WM_WS_E (motor) en un puerto propio y comprobar su salud cada segundo.
- *    Si el motor no responde o responde KO, la estación pasa a FUGA (Leak, rojo).
- *  - Recibir de WM_Central las órdenes (iniciar/parar/bloquear/activar) y reenviarlas
- *    al motor.
- *  - Ofrecer un menú local para controlar la estación (riego manual, bloqueo, etc.).
- *
- * Parámetros (argumentos o variables de entorno):
- *   puerto-motor  WM_MONITOR_PORT
- *   ip-central    WM_CENTRAL_HOST
- *   puerto-central WM_CENTRAL_PORT
- *   id-ws         WM_WS_ID
- *   ubicacion     WM_WS_LOCATION
- *   caudal L/min  WM_WS_FLOW
- *   [intervalo]   WM_STATUS_INTERVAL_MS  (por defecto 1000)
+ *  - Conectarse por HTTPS a WM_Registry para darse de alta (PUT /api/registry/ws/{id}),
+ *    obtener su credencial de acceso y guardarla en disco, o darse de baja (DELETE).
+ *  - Autenticarse contra WM_Central sin exponer en claro los datos de identificación
+ *    (cifra AUTH#id#ubicacion#caudal con la clave derivada del hash SHA-256 de la
+ *    credencial emitida por WM_Registry) y recibir la clave simétrica AES-256 única.
+ *  - Entregar la clave simétrica al motor (WM_WS_E) y cifrar con AES-256-GCM todas
+ *    las tramas intercambiadas con WM_Central y con WM_WS_E.
+ *  - Si WM_Central revoca/restaura las claves de esta WS (KEY_REVOKED), la estación
+ *    queda fuera de servicio y espera a que el usuario pulse la opción de reautenticar
+ *    en el menú/GUI para obtener una nueva clave simétrica.
  */
 public final class WM_WS_M {
 
     private static final int TIMEOUT_CONEXION_CENTRAL_MS = 5_000;
     private static final int TIMEOUT_LECTURA_CENTRAL_MS = 8_000;
-    private static final int TIMEOUT_CONEXION_MOTOR_MS = 3_000;
     private static final long MOTOR_OBSOLETO_MS = 3_500L;
     private static final long SONDEO_MOTOR_MS = 700L;
 
@@ -54,12 +59,20 @@ public final class WM_WS_M {
     private final String ubicacion;
     private final double caudalNominal;
     private final long intervaloEstadoMs;
+    private final String urlRegistry;
+    private final Path ficheroCredencial;
 
     private final EnlaceMotor motor;
 
     private volatile boolean ejecutando = true;
     private volatile boolean centralConectada;
     private volatile String ultimoAckCentral = "";
+
+    // Seguridad Release 2.
+    private volatile String credencialRegistry = "";
+    private volatile String claveSimetrica = "";
+    private volatile boolean requiereReautenticacion;
+    private volatile String mensajeSeguridad = "Sin autenticar";
 
     private Socket socketCentral;
     private InputStream entradaCentral;
@@ -69,7 +82,8 @@ public final class WM_WS_M {
     private volatile String ultimoEstadoCentral = "";
 
     private WM_WS_M(int puertoMotor, String ipCentral, int puertoCentral, int idWs,
-                    String ubicacion, double caudalNominal, long intervaloEstadoMs) {
+                    String ubicacion, double caudalNominal, long intervaloEstadoMs,
+                    String urlRegistry, String dirEstado) {
         this.puertoMotor = puertoMotor;
         this.ipCentral = ipCentral;
         this.puertoCentral = puertoCentral;
@@ -77,7 +91,10 @@ public final class WM_WS_M {
         this.ubicacion = ubicacion;
         this.caudalNominal = caudalNominal;
         this.intervaloEstadoMs = Math.max(250L, intervaloEstadoMs);
+        this.urlRegistry = urlRegistry.endsWith("/") ? urlRegistry.substring(0, urlRegistry.length() - 1) : urlRegistry;
+        this.ficheroCredencial = Paths.get(dirEstado, "ws_" + idWs + ".cred");
         this.motor = new EnlaceMotor(this, puertoMotor);
+        cargarCredencialDisco();
     }
 
     public static void main(String[] args) {
@@ -86,15 +103,15 @@ public final class WM_WS_M {
             p = Parametros.cargar(args);
         } catch (IllegalArgumentException e) {
             System.err.println("Error de configuración: " + e.getMessage());
-            System.err.println("Uso: java WM_WS_M <puertoMotor> <ipCentral> <puertoCentral> <idWS> <ubicacion> <caudalLMin> [intervaloMs]");
+            System.err.println("Uso: java WM_WS_M <puertoMotor> <ipCentral> <puertoCentral> <idWS> <ubicacion> <caudalLMin> [intervaloMs] [urlRegistry]");
             System.err.println("También se admiten WM_MONITOR_PORT, WM_CENTRAL_HOST, WM_CENTRAL_PORT,");
-            System.err.println("WM_WS_ID, WM_WS_LOCATION, WM_WS_FLOW y WM_STATUS_INTERVAL_MS.");
+            System.err.println("WM_WS_ID, WM_WS_LOCATION, WM_WS_FLOW, WM_STATUS_INTERVAL_MS y WM_REGISTRY_URL.");
             System.exit(2);
             return;
         }
 
         WM_WS_M monitor = new WM_WS_M(p.puertoMotor, p.ipCentral, p.puertoCentral, p.idWs,
-                p.ubicacion, p.caudal, p.intervaloMs);
+                p.ubicacion, p.caudal, p.intervaloMs, p.urlRegistry, p.dirEstado);
         Runtime.getRuntime().addShutdownHook(new Thread(monitor::detener, "wm-ws-monitor-shutdown"));
 
         boolean graphical = false;
@@ -112,30 +129,42 @@ public final class WM_WS_M {
 
     private void iniciar(boolean conConsola) {
         System.out.println("=================================================");
-        System.out.println(" WM_WS_M - MONITOR DE ESTACIÓN");
+        System.out.println(" WM_WS_M - MONITOR DE ESTACIÓN (RELEASE 2)");
         System.out.println("=================================================");
         System.out.println("WS ID ...........: " + idWs);
         System.out.println("Ubicación .......: " + ubicacion);
         System.out.println("Caudal nominal ..: " + fmt(caudalNominal) + " L/min");
         System.out.println("Motor escuchando : puerto " + puertoMotor);
         System.out.println("WM_Central ......: " + ipCentral + ":" + puertoCentral);
-        System.out.println("Intervalo estado : " + intervaloEstadoMs + " ms");
+        System.out.println("WM_Registry .....: " + urlRegistry);
+        System.out.println("Credencial local : " + (tieneCredencial() ? "CARGADA" : "NO REGISTRADA (use opción 6)"));
         System.out.println("=================================================");
 
         motor.start();
         if (conConsola) iniciarConsola();
 
+        // Si se solicita auto-registro por entorno (útil en despliegues automatizados/Docker)
+        if (!tieneCredencial() && Boolean.parseBoolean(Parametros.env("WM_AUTO_REGISTER", "false"))) {
+            registrarEnRegistry();
+        }
+
         long siguiente = System.currentTimeMillis();
         while (ejecutando) {
             try {
-                if (socketCentral == null || socketCentral.isClosed()) {
-                    if (!conectarYAutenticar()) {
-                        // Credenciales rechazadas: no tiene sentido reintentar en bucle.
-                        if (ejecutando) dormir(3_000L);
-                        continue;
+                if (requiereReautenticacion) {
+                    cerrarSocketCentral();
+                } else if (!tieneCredencial()) {
+                    mensajeSeguridad = "Sin credencial: registre la WS en WM_Registry (opción 6)";
+                    cerrarSocketCentral();
+                } else {
+                    if (socketCentral == null || socketCentral.isClosed()) {
+                        if (!conectarYAutenticar()) {
+                            if (ejecutando) dormir(2_500L);
+                            continue;
+                        }
                     }
+                    enviarEstadoCentral();
                 }
-                enviarEstadoCentral();
             } catch (Exception e) {
                 desconectarCentral("Imposible conectar con WM_Central: " + mensajeCorto(e));
             }
@@ -152,9 +181,131 @@ public final class WM_WS_M {
         detener();
     }
 
-    // ---------------------------------------------------------------- Central
+    // ---------------------------------------------------------------- WM_Registry (HTTPS)
+
+    public boolean tieneCredencial() {
+        return credencialRegistry != null && !credencialRegistry.trim().isEmpty();
+    }
+
+    private void cargarCredencialDisco() {
+        String envCred = System.getenv("WM_WS_CREDENTIAL");
+        if (envCred != null && !envCred.trim().isEmpty()) {
+            credencialRegistry = envCred.trim();
+            mensajeSeguridad = "Credencial cargada por entorno";
+            return;
+        }
+        if (!Files.isRegularFile(ficheroCredencial)) return;
+        Properties p = new Properties();
+        try (InputStream in = Files.newInputStream(ficheroCredencial)) {
+            p.load(in);
+            String c = p.getProperty("credential", "").trim();
+            if (!c.isEmpty()) {
+                credencialRegistry = c;
+                mensajeSeguridad = "Credencial cargada de disco";
+            }
+        } catch (Exception e) {
+            System.err.println("[REGISTRY] No se pudo leer " + ficheroCredencial + ": " + mensajeCorto(e));
+        }
+    }
+
+    private void guardarCredencialDisco(String credencial) {
+        try {
+            if (ficheroCredencial.getParent() != null) Files.createDirectories(ficheroCredencial.getParent());
+            Properties p = new Properties();
+            p.setProperty("wsId", Integer.toString(idWs));
+            p.setProperty("location", ubicacion);
+            p.setProperty("credential", credencial == null ? "" : credencial);
+            try (OutputStream out = Files.newOutputStream(ficheroCredencial)) {
+                p.store(out, "Credencial de WM_Registry para WS " + idWs);
+            }
+        } catch (Exception e) {
+            System.err.println("[REGISTRY] No se pudo guardar la credencial en disco: " + mensajeCorto(e));
+        }
+    }
+
+    /**
+     * Se conecta por HTTPS a WM_Registry (PUT /api/registry/ws/{id}), registra la WS y
+     * guarda la credencial devuelta para autenticarse ante WM_Central.
+     */
+    public synchronized String registrarEnRegistry() {
+        String endpoint = urlRegistry + "/api/registry/ws/" + idWs;
+        String cuerpo = "{\"location\":\"" + escaparJson(ubicacion) + "\"}";
+        try {
+            RespuestaHttp resp = peticionHttps("PUT", endpoint, cuerpo);
+            if (resp.codigo != 200 && resp.codigo != 201) {
+                String err = extraerCampoJson(resp.cuerpo, "error");
+                String msg = "WM_Registry respondió HTTP " + resp.codigo + (err != null ? ": " + err : "");
+                mensajeSeguridad = msg;
+                System.err.println("[REGISTRY] " + msg);
+                return msg;
+            }
+            String cred = extraerCampoJson(resp.cuerpo, "credential");
+            if (cred == null || cred.trim().isEmpty()) {
+                String msg = "WM_Registry no devolvió el campo 'credential'.";
+                mensajeSeguridad = msg;
+                return msg;
+            }
+            this.credencialRegistry = cred.trim();
+            this.requiereReautenticacion = false;
+            this.claveSimetrica = "";
+            guardarCredencialDisco(this.credencialRegistry);
+            cerrarSocketCentral();
+            mensajeSeguridad = "Alta en WM_Registry completada; credencial recibida por HTTPS.";
+            System.out.println("[REGISTRY] " + mensajeSeguridad + " (token=" + acortarToken(this.credencialRegistry) + ")");
+            return null;
+        } catch (Exception e) {
+            String msg = "Error conectando con WM_Registry (" + endpoint + "): " + mensajeCorto(e);
+            mensajeSeguridad = msg;
+            System.err.println("[REGISTRY] " + msg);
+            return msg;
+        }
+    }
+
+    /** Da de baja la estación en WM_Registry (DELETE /api/registry/ws/{id}). */
+    public synchronized String darDeBajaEnRegistry() {
+        String endpoint = urlRegistry + "/api/registry/ws/" + idWs;
+        try {
+            RespuestaHttp resp = peticionHttps("DELETE", endpoint, null);
+            if (resp.codigo != 200 && resp.codigo != 204) {
+                String err = extraerCampoJson(resp.cuerpo, "error");
+                return "WM_Registry respondió HTTP " + resp.codigo + (err != null ? ": " + err : "");
+            }
+            this.credencialRegistry = "";
+            this.claveSimetrica = "";
+            this.requiereReautenticacion = false;
+            try { Files.deleteIfExists(ficheroCredencial); } catch (IOException ignorada) { }
+            cerrarSocketCentral();
+            motor.actualizarClaveSimetrica("");
+            mensajeSeguridad = "WS dada de baja en WM_Registry; credenciales eliminadas.";
+            System.out.println("[REGISTRY] " + mensajeSeguridad);
+            return null;
+        } catch (Exception e) {
+            String msg = "Error al dar de baja en WM_Registry: " + mensajeCorto(e);
+            System.err.println("[REGISTRY] " + msg);
+            return msg;
+        }
+    }
+
+    /**
+     * Fuerza una nueva autenticación contra WM_Central usando la credencial actual
+     * (necesario cuando WM_Central revoca/restaura las claves de la WS).
+     */
+    public synchronized String reautenticarConCentral() {
+        if (!tieneCredencial()) {
+            return "No hay credencial local. Dé de alta la WS en WM_Registry primero.";
+        }
+        this.requiereReautenticacion = false;
+        this.claveSimetrica = "";
+        cerrarSocketCentral();
+        mensajeSeguridad = "Reautenticando con WM_Central para obtener nueva clave simétrica...";
+        System.out.println("[CENTRAL] " + mensajeSeguridad);
+        return null;
+    }
+
+    // ---------------------------------------------------------------- Central (Sockets cifrados)
 
     private boolean conectarYAutenticar() {
+        if (!tieneCredencial()) return false;
         Socket s = new Socket();
         try {
             s.connect(new InetSocketAddress(ipCentral, puertoCentral), TIMEOUT_CONEXION_CENTRAL_MS);
@@ -169,27 +320,49 @@ public final class WM_WS_M {
                 throw new IOException("WM_Central no aceptó la petición de sesión (código " + respuesta + ")");
             }
 
+            // Derivamos la clave de autenticación desde el SHA-256 de la credencial del Registry.
+            // Así los datos de identificación viajan cifrados con AES-256-GCM y nunca en claro.
+            String hashCredencial = WireProtocol.sha256Hex(credencialRegistry);
+            String claveCredencial = WireProtocol.claveDesdeHexSha256(hashCredencial);
+
             String ubicacionCodificada = URLEncoder.encode(ubicacion, StandardCharsets.UTF_8.name());
-            WireProtocol.enviarTrama(out, "HELLO#" + idWs + "#" + ubicacionCodificada + "#" + fmt(caudalNominal));
+            String payloadIdentificacion = "AUTH#" + idWs + "#" + ubicacionCodificada + "#" + fmt(caudalNominal);
+            String identificacionCifrada = WireProtocol.cifrar(payloadIdentificacion, claveCredencial);
+
+            WireProtocol.enviarTrama(out, "HELLO#" + idWs + "#" + identificacionCifrada);
             int ack = leerControl(in, TIMEOUT_LECTURA_CENTRAL_MS);
             if (ack != WireProtocol.ACK) throw new IOException("WM_Central no confirmó el HELLO (código " + ack + ")");
 
             String respuestaHello = WireProtocol.leerTrama(in);
             WireProtocol.enviarControl(out, WireProtocol.ACK);
             if (respuestaHello == null || !respuestaHello.startsWith("HELLO_OK#OK")) {
-                System.err.println("REGISTRO DENEGADO por WM_Central: " + respuestaHello);
-                System.err.println("La WS " + idWs + " no está autorizada. Revise WM_WS_ALLOWED_IDS en la central.");
+                String detalle = respuestaHello == null ? "Sin respuesta" : respuestaHello;
+                mensajeSeguridad = "Autenticación denegada por WM_Central: " + detalle;
+                System.err.println("[CENTRAL] " + mensajeSeguridad);
                 s.close();
-                ejecutando = false;
                 return false;
             }
+
+            // Extraemos y desciframos la clave simétrica única devuelta por WM_Central:
+            // HELLO_OK#OK#WS_<id>_REGISTRADA#ENC#<iv>#<ciphertext>
+            int idxEnc = respuestaHello.indexOf("#ENC#");
+            if (idxEnc < 0) {
+                s.close();
+                throw new IOException("WM_Central no entregó la clave simétrica cifrada en HELLO_OK");
+            }
+            String tramaClave = respuestaHello.substring(idxEnc + 1);
+            String nuevaClaveSimetrica = WireProtocol.descifrar(tramaClave, claveCredencial);
 
             socketCentral = s;
             entradaCentral = in;
             salidaCentral = out;
+            claveSimetrica = nuevaClaveSimetrica;
             centralConectada = true;
+            requiereReautenticacion = false;
             ultimoEstadoCentral = "";
-            System.out.println("[CENTRAL] Sesión autenticada: " + respuestaHello);
+            motor.actualizarClaveSimetrica(nuevaClaveSimetrica);
+            mensajeSeguridad = "Autenticada · Clave AES-256 activa (" + acortarToken(nuevaClaveSimetrica) + ")";
+            System.out.println("[CENTRAL] Sesión autenticada y clave simétrica recibida para WS " + idWs + ".");
             return true;
         } catch (Exception e) {
             try { s.close(); } catch (IOException ignored) { }
@@ -199,25 +372,33 @@ public final class WM_WS_M {
     }
 
     private void enviarEstadoCentral() throws IOException {
+        if (claveSimetrica == null || claveSimetrica.isEmpty()) {
+            throw new IOException("No hay clave simétrica activa");
+        }
         EstadoMotor estado = motor.estadoParaCentral();
         String idSolicitud = estado.idSolicitud == null ? "" : estado.idSolicitud;
-        String trama = "STATUS#" + estado.estado + "#" + fmt(estado.caudal) + "#" + fmt(estado.volumen)
+        String tramaPlana = "STATUS#" + estado.estado + "#" + fmt(estado.caudal) + "#" + fmt(estado.volumen)
                 + "#" + estado.segundos + "#" + idSolicitud + "#" + estado.operario;
-        WireProtocol.enviarTrama(salidaCentral, trama);
+        WireProtocol.enviarTramaCifrada(salidaCentral, tramaPlana, claveSimetrica);
 
         int ack = leerControl(entradaCentral, TIMEOUT_LECTURA_CENTRAL_MS);
         if (ack != WireProtocol.ACK) {
             throw new IOException("WM_Central no confirmó la trama de estado (código " + ack + ")");
         }
-        String respuesta = WireProtocol.leerTrama(entradaCentral);
+        String tramaRespuesta = WireProtocol.leerTrama(entradaCentral);
         WireProtocol.enviarControl(salidaCentral, WireProtocol.ACK);
-        centralConectada = true;
 
+        String respuesta = WireProtocol.esTramaCifrada(tramaRespuesta)
+                ? WireProtocol.descifrar(tramaRespuesta, claveSimetrica)
+                : tramaRespuesta;
+
+        if (respuesta != null && (respuesta.contains("KEY_REVOKED") || respuesta.contains("KEY_INVALID"))) {
+            manejarClaveRevocadaPorCentral();
+            return;
+        }
+
+        centralConectada = true;
         if (respuesta != null && respuesta.startsWith("ACK#STATUS#OK")) {
-            // Sólo se confirma al motor el informe FINAL de un servicio. Si se confirmara
-            // también mientras la estación está REGANDO, el motor borraría su informe
-            // final antes de que CENTRAL llegue a observar la transición a disponible y
-            // el riego se cerraría como fallido por timeout.
             if (!idSolicitud.isEmpty() && !"REGANDO".equals(estado.estado)) {
                 ultimoAckCentral = idSolicitud;
             }
@@ -226,11 +407,16 @@ public final class WM_WS_M {
         procesarComandosCentral(respuesta);
     }
 
-    /**
-     * WM_Central adjunta las órdenes pendientes a la respuesta de cada STATUS:
-     *   ACK#STATUS#OK#CMD#TIPO|idSolicitud|operario|duracion#CMD#TIPO...
-     * Se reenvían al motor sin bloquear el envío de estados.
-     */
+    private void manejarClaveRevocadaPorCentral() {
+        requiereReautenticacion = true;
+        claveSimetrica = "";
+        centralConectada = false;
+        mensajeSeguridad = "CLAVE REVOCADA por WM_Central. Estación fuera de servicio; pulse 'Reautenticar en Central'.";
+        System.err.println("[SEGURIDAD] " + mensajeSeguridad);
+        motor.encolarComando("BLOCK_WS|KEY-REVOKED-" + UUID.randomUUID() + "|0|0");
+        cerrarSocketCentral();
+    }
+
     private void procesarComandosCentral(String respuesta) {
         if (respuesta == null) return;
         String[] partes = respuesta.split("#", -1);
@@ -239,7 +425,7 @@ public final class WM_WS_M {
                 String comando = partes[i + 1];
                 if (!comando.trim().isEmpty()) {
                     motor.encolarComando(comando);
-                    System.out.println("[CENTRAL] Orden recibida: " + comando);
+                    System.out.println("[CENTRAL] Orden cifrada recibida y descifrada: " + comando);
                 }
             }
         }
@@ -265,6 +451,7 @@ public final class WM_WS_M {
         socketCentral = null;
         entradaCentral = null;
         salidaCentral = null;
+        centralConectada = false;
         if (s != null) try { s.close(); } catch (IOException ignored) { }
     }
 
@@ -276,18 +463,38 @@ public final class WM_WS_M {
             while (ejecutando) {
                 try {
                     System.out.println();
-                    System.out.println("--- MENÚ WM_WS (monitor) ---");
+                    System.out.println("--- MENÚ WM_WS_M (monitor - Release 2) ---");
                     System.out.println("1. Iniciar riego local | 2. Bloquear WS | 3. Activar WS");
-                    System.out.println("4. Parar riego        | 5. Ver estado | 0. Salir");
+                    System.out.println("4. Parar riego         | 5. Ver estado");
+                    System.out.println("6. Alta en WM_Registry (HTTPS) | 7. Reautenticar en WM_Central");
+                    System.out.println("8. Baja en WM_Registry (HTTPS) | 0. Salir");
                     System.out.print("Opción: ");
                     if (!in.hasNextLine()) return;
                     String opcion = in.nextLine().trim();
                     switch (opcion) {
                         case "1": iniciarRiegoLocal(in); break;
-                        case "2": enviarComandoLocal("BLOCK_WS", 0); break;
-                        case "3": enviarComandoLocal("ACTIVATE_WS", 0); break;
-                        case "4": enviarComandoLocal("STOP_IRRIGATION", 0); break;
+                        case "2": enviarComandoLocal("BLOCK_WS"); break;
+                        case "3": enviarComandoLocal("ACTIVATE_WS"); break;
+                        case "4": enviarComandoLocal("STOP_IRRIGATION"); break;
                         case "5": imprimirEstadoForzado(); break;
+                        case "6":
+                            String errAlta = registrarEnRegistry();
+                            System.out.println(errAlta == null
+                                    ? "Alta en WM_Registry completada; conectando con WM_Central..."
+                                    : "Fallo en alta: " + errAlta);
+                            break;
+                        case "7":
+                            String errReauth = reautenticarConCentral();
+                            System.out.println(errReauth == null
+                                    ? "Reautenticación solicitada."
+                                    : errReauth);
+                            break;
+                        case "8":
+                            String errBaja = darDeBajaEnRegistry();
+                            System.out.println(errBaja == null
+                                    ? "WS dada de baja correctamente en WM_Registry."
+                                    : "Fallo en baja: " + errBaja);
+                            break;
                         case "0":
                             System.out.println("Cerrando monitor...");
                             ejecutando = false;
@@ -304,14 +511,6 @@ public final class WM_WS_M {
     }
 
     private void iniciarRiegoLocal(Scanner in) {
-        if (!centralConectada) {
-            System.out.println("No se puede iniciar un riego: Imposible conectar con WM_Central.");
-            return;
-        }
-        if (!motor.estaDisponible()) {
-            System.out.println("No se puede iniciar un riego: la estación está Averiada (motor no disponible).");
-            return;
-        }
         System.out.print("Duración del riego en segundos (1-86400): ");
         if (!in.hasNextLine()) return;
         int duracion;
@@ -321,27 +520,24 @@ public final class WM_WS_M {
             System.out.println("Duración no válida.");
             return;
         }
-        if (duracion < 1 || duracion > 86400) {
-            System.out.println("La duración debe estar entre 1 y 86400 segundos.");
-            return;
-        }
-        String idSolicitud = "LOCAL-" + UUID.randomUUID();
-        motor.encolarComando("START_IRRIGATION|" + idSolicitud + "|0|" + duracion);
-        System.out.println("Solicitud de riego local enviada al motor.");
+        String err = solicitarRiegoLocal(duracion);
+        System.out.println(err == null ? "Solicitud de riego local enviada al motor." : err);
     }
 
-    private void enviarComandoLocal(String tipo, int operario) {
+    private void enviarComandoLocal(String tipo) {
         String error = enviarComandoMonitor(tipo);
         System.out.println(error == null ? "Orden " + tipo + " enviada al motor." : error);
     }
 
-    /** Inicia un riego local sin usar la consola. Devuelve null si se encoló correctamente. */
     public String solicitarRiegoLocal(int duracion) {
+        if (requiereReautenticacion) {
+            return "No se puede iniciar un riego: clave simétrica revocada por WM_Central. Reautentique la WS.";
+        }
         if (!centralConectada) {
             return "No se puede iniciar un riego: Imposible conectar con WM_Central.";
         }
         if (!motor.estaDisponible()) {
-            return "No se puede iniciar un riego: la estación está Averiada (motor no disponible).";
+            return "No se puede iniciar un riego: la estación no está disponible (averiada o bloqueada).";
         }
         if (duracion < 1 || duracion > 86400) {
             return "La duración debe estar entre 1 y 86400 segundos.";
@@ -350,22 +546,26 @@ public final class WM_WS_M {
         return null;
     }
 
-    /** Encola una orden local (BLOCK_WS, ACTIVATE_WS o STOP_IRRIGATION). */
     public String enviarComandoMonitor(String tipo) {
         if (!motor.estaConectado()) {
             return "No se puede enviar la orden: el motor no está conectado.";
+        }
+        if ("ACTIVATE_WS".equals(tipo) && requiereReautenticacion) {
+            return "La clave simétrica fue revocada por WM_Central. Pulse 'Reautenticar en Central' primero.";
         }
         motor.encolarComando(tipo + "|LOCAL-" + UUID.randomUUID() + "|0|0");
         return null;
     }
 
-    /** Fotografía del estado para la interfaz gráfica. */
     public VistaMonitor vistaMonitor() {
         EstadoMotor estado = motor.estadoParaCentral();
         return new VistaMonitor(idWs, ubicacion, caudalNominal, centralConectada,
                 motor.estaConectado(), motor.sinRespuesta(), estado.estado,
                 estado.caudal, estado.volumen, estado.segundos,
-                estado.idSolicitud, estado.operario, ultimoAckCentral);
+                estado.idSolicitud, estado.operario, ultimoAckCentral,
+                urlRegistry, tieneCredencial(),
+                claveSimetrica != null && !claveSimetrica.isEmpty(),
+                requiereReautenticacion, mensajeSeguridad);
     }
 
     // ---------------------------------------------------------------- Panel
@@ -375,9 +575,11 @@ public final class WM_WS_M {
         String motorTxt = motor.estaConectado()
                 ? (motor.sinRespuesta() ? "SIN RESPUESTA" : "OK")
                 : "DESCONECTADO";
+        String segTxt = requiereReautenticacion ? "CLAVE_REVOCADA"
+                : (claveSimetrica != null && !claveSimetrica.isEmpty() ? "AES-256" : "SIN_CLAVE");
         String linea = String.format(Locale.ROOT,
-                "WS %d [%s] | CENTRAL: %s | MOTOR: %s | ESTADO: %s | Caudal: %s L/min | Agua: %s L%s",
-                idWs, ubicacion, centralConectada ? "CONECTADA" : "SIN CONEXIÓN", motorTxt,
+                "WS %d [%s] | CENTRAL: %s (%s) | MOTOR: %s | ESTADO: %s | Caudal: %s L/min | Agua: %s L%s",
+                idWs, ubicacion, centralConectada ? "CONECTADA" : "SIN CONEXIÓN", segTxt, motorTxt,
                 etiquetaEstado(e.estado), fmt(e.caudal), fmt(e.volumen),
                 e.operario > 0 ? " | Operario: " + e.operario : "");
         if (!linea.equals(ultimaLineaEstado)) {
@@ -409,6 +611,77 @@ public final class WM_WS_M {
         cerrarSocketCentral();
     }
 
+    // ---------------------------------------------------------------- Cliente HTTPS Registry
+
+    private static final class RespuestaHttp {
+        final int codigo;
+        final String cuerpo;
+        RespuestaHttp(int codigo, String cuerpo) {
+            this.codigo = codigo;
+            this.cuerpo = cuerpo == null ? "" : cuerpo;
+        }
+    }
+
+    private static RespuestaHttp peticionHttps(String metodo, String url, String cuerpoJson) throws Exception {
+        HttpsURLConnection conn = (HttpsURLConnection) URI.create(url).toURL().openConnection();
+        if (url.startsWith("https://")) {
+            SSLContext sc = crearSslContextConfianzaLaboratorio();
+            conn.setSSLSocketFactory(sc.getSocketFactory());
+            conn.setHostnameVerifier((hostname, session) -> true);
+        }
+        conn.setRequestMethod(metodo);
+        conn.setConnectTimeout(6_000);
+        conn.setReadTimeout(8_000);
+        conn.setRequestProperty("Accept", "application/json");
+        if (cuerpoJson != null) {
+            byte[] bytes = cuerpoJson.getBytes(StandardCharsets.UTF_8);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(bytes);
+            }
+        }
+        int code = conn.getResponseCode();
+        InputStream stream = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
+        String resp = "";
+        if (stream != null) {
+            try (InputStream in = stream) {
+                resp = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            }
+        }
+        return new RespuestaHttp(code, resp);
+    }
+
+    private static SSLContext crearSslContextConfianzaLaboratorio() throws Exception {
+        TrustManager[] trustAll = new TrustManager[]{
+                new X509TrustManager() {
+                    @Override public void checkClientTrusted(X509Certificate[] chain, String authType) { }
+                    @Override public void checkServerTrusted(X509Certificate[] chain, String authType) { }
+                    @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                }
+        };
+        SSLContext sc = SSLContext.getInstance("TLS");
+        sc.init(null, trustAll, new SecureRandom());
+        return sc;
+    }
+
+    private static String extraerCampoJson(String json, String campo) {
+        if (json == null || campo == null) return null;
+        Pattern p = Pattern.compile("\"" + Pattern.quote(campo) + "\"\\s*:\\s*\"([^\"]*)\"");
+        Matcher m = p.matcher(json);
+        return m.find() ? m.group(1) : null;
+    }
+
+    private static String escaparJson(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"");
+    }
+
+    private static String acortarToken(String t) {
+        if (t == null || t.length() <= 10) return t == null ? "-" : t;
+        return t.substring(0, 6) + "..." + t.substring(t.length() - 4);
+    }
+
     // ---------------------------------------------------------------- Utilidades
 
     private static int leerControl(InputStream in, int timeoutMs) throws IOException {
@@ -419,7 +692,6 @@ public final class WM_WS_M {
             if (b == WireProtocol.ACK || b == WireProtocol.NACK || b == WireProtocol.ENQ || b == WireProtocol.EOT) {
                 return b;
             }
-            // Ignora cualquier byte residual que no sea de control.
         }
         throw new SocketTimeoutException("Tiempo de espera agotado leyendo un byte de control");
     }
@@ -443,7 +715,6 @@ public final class WM_WS_M {
 
     // ---------------------------------------------------------------- Motor
 
-    /** Datos de la estación para la interfaz gráfica del monitor. */
     public static final class VistaMonitor {
         public final int idWs;
         public final String ubicacion;
@@ -458,11 +729,18 @@ public final class WM_WS_M {
         public final String idSolicitud;
         public final int idOperario;
         public final String ultimoAckCentral;
+        public final String urlRegistry;
+        public final boolean tieneCredencial;
+        public final boolean cifradoActivo;
+        public final boolean claveRevocada;
+        public final String mensajeSeguridad;
 
         VistaMonitor(int idWs, String ubicacion, double caudalNominal, boolean centralConectada,
-                    boolean motorConectado, boolean motorSinRespuesta, String estadoMotor,
-                    double caudalLMin, double litros, long segundos,
-                    String idSolicitud, int idOperario, String ultimoAckCentral) {
+                     boolean motorConectado, boolean motorSinRespuesta, String estadoMotor,
+                     double caudalLMin, double litros, long segundos,
+                     String idSolicitud, int idOperario, String ultimoAckCentral,
+                     String urlRegistry, boolean tieneCredencial, boolean cifradoActivo,
+                     boolean claveRevocada, String mensajeSeguridad) {
             this.idWs = idWs;
             this.ubicacion = ubicacion;
             this.caudalNominal = caudalNominal;
@@ -476,10 +754,14 @@ public final class WM_WS_M {
             this.idSolicitud = idSolicitud;
             this.idOperario = idOperario;
             this.ultimoAckCentral = ultimoAckCentral;
+            this.urlRegistry = urlRegistry;
+            this.tieneCredencial = tieneCredencial;
+            this.cifradoActivo = cifradoActivo;
+            this.claveRevocada = claveRevocada;
+            this.mensajeSeguridad = mensajeSeguridad;
         }
     }
 
-    /** Estado agregado que se envía a WM_Central. */
     static final class EstadoMotor {
         String estado = "FUGA";
         double caudal;
@@ -490,8 +772,9 @@ public final class WM_WS_M {
     }
 
     /**
-     * Enlace con WM_WS_E. Mantiene una única conexión, le hace POLL cada segundo,
-     * recibe su estado y le reenvía las órdenes de WM_Central o del menú local.
+     * Enlace con WM_WS_E. Le entrega la identidad y la clave simétrica recibida de
+     * WM_Central; cuando hay clave simétrica activa, cifra con AES-256-GCM todas las
+     * tramas CMD y POLL/STATUS hacia y desde el motor.
      */
     static final class EnlaceMotor extends Thread {
         private final WM_WS_M monitor;
@@ -504,6 +787,8 @@ public final class WM_WS_M {
         private volatile long ultimoMensaje;
         private volatile String ultimoAckCentral = "";
         private volatile boolean centralConectada;
+        private volatile String claveSimetricaMotor = "";
+        private volatile boolean clavePendienteEnviar;
 
         private volatile String estado = "FUGA";
         private volatile double caudal;
@@ -526,6 +811,11 @@ public final class WM_WS_M {
             if (comando != null && !comando.trim().isEmpty()) comandos.offer(comando);
         }
 
+        void actualizarClaveSimetrica(String nuevaClave) {
+            this.claveSimetricaMotor = nuevaClave == null ? "" : nuevaClave.trim();
+            this.clavePendienteEnviar = true;
+        }
+
         void confirmarConCentral(String idSolicitud, boolean online) {
             this.ultimoAckCentral = idSolicitud == null ? "" : idSolicitud;
             this.centralConectada = online;
@@ -540,7 +830,6 @@ public final class WM_WS_M {
             boolean motorCaido = !conectado || sinRespuesta() || "FUGA".equals(estado) ||
                     System.currentTimeMillis() - ultimoMensaje > MOTOR_OBSOLETO_MS;
             if (motorCaido) {
-                // La telemetría se conserva para poder informar del volumen ya regado.
                 e.estado = "FUGA";
                 e.caudal = 0;
                 e.volumen = volumen;
@@ -563,7 +852,7 @@ public final class WM_WS_M {
             try {
                 servidor = new ServerSocket();
                 servidor.setReuseAddress(true);
-                servidor.bind(new java.net.InetSocketAddress(puerto));
+                servidor.bind(new InetSocketAddress(puerto));
             } catch (IOException e) {
                 System.err.println("[MOTOR] No se pudo abrir el puerto " + puerto + ": " + e.getMessage());
                 activo = false;
@@ -587,6 +876,7 @@ public final class WM_WS_M {
 
         private void atenderMotor(Socket s) {
             socketActual = s;
+            String claveActivaEnMotor = "";
             try {
                 s.setKeepAlive(true);
                 s.setSoTimeout((int) Math.max(MOTOR_OBSOLETO_MS, SONDEO_MOTOR_MS + 1_500));
@@ -594,20 +884,44 @@ public final class WM_WS_M {
                 OutputStream out = new BufferedOutputStream(s.getOutputStream());
 
                 String ubicacion = URLEncoder.encode(monitor.ubicacion, StandardCharsets.UTF_8.name());
-                WireProtocol.enviarTrama(out, "ID#" + monitor.idWs + "#" + ubicacion + "#" + fmt(monitor.caudalNominal));
+                String claveInicial = claveSimetricaMotor;
+                WireProtocol.enviarTrama(out, "ID#" + monitor.idWs + "#" + ubicacion + "#" + fmt(monitor.caudalNominal)
+                        + "#" + (claveInicial == null ? "" : claveInicial));
                 int ack = in.read();
                 if (ack != WireProtocol.ACK) throw new IOException("El motor no confirmó la identificación (código " + ack + ")");
-                System.out.println("[MOTOR] WM_WS_E identificado correctamente.");
+                claveActivaEnMotor = claveInicial == null ? "" : claveInicial;
+                clavePendienteEnviar = false;
+                System.out.println("[MOTOR] WM_WS_E identificado correctamente"
+                        + (!claveActivaEnMotor.isEmpty() ? " (canal motor cifrado AES-256-GCM)." : "."));
 
                 conectado = true;
                 sinRespuesta = false;
                 ultimoMensaje = System.currentTimeMillis();
 
                 while (activo && !s.isClosed()) {
-                    // 1) Órdenes pendientes (central o menú local).
+                    // Si la central entregó o rotó la clave simétrica, se actualiza en el motor.
+                    if (clavePendienteEnviar) {
+                        String nueva = claveSimetricaMotor;
+                        String tramaKey = "KEY#" + (nueva == null ? "" : nueva);
+                        if (!claveActivaEnMotor.isEmpty()) {
+                            tramaKey = WireProtocol.cifrar(tramaKey, claveActivaEnMotor);
+                        }
+                        WireProtocol.enviarTrama(out, tramaKey);
+                        int ck = in.read();
+                        if (ck != WireProtocol.ACK) {
+                            throw new IOException("El motor no confirmó la actualización de clave simétrica");
+                        }
+                        claveActivaEnMotor = nueva == null ? "" : nueva;
+                        clavePendienteEnviar = false;
+                    }
+
                     String comando = comandos.poll(SONDEO_MOTOR_MS, TimeUnit.MILLISECONDS);
                     if (comando != null) {
-                        WireProtocol.enviarTrama(out, "CMD#" + comando);
+                        String tramaCmd = "CMD#" + comando;
+                        if (!claveActivaEnMotor.isEmpty()) {
+                            tramaCmd = WireProtocol.cifrar(tramaCmd, claveActivaEnMotor);
+                        }
+                        WireProtocol.enviarTrama(out, tramaCmd);
                         int c = in.read();
                         if (c == WireProtocol.NACK) {
                             comandos.offer(comando);
@@ -616,21 +930,23 @@ public final class WM_WS_M {
                         }
                     }
 
-                    // 2) Comprobación de salud + estado. POLL/STATUS es una
-                    // petición-respuesta: el LRC protege la trama y no se envía ACK
-                    // adicional (evita desincronizar el flujo de bytes).
-                    WireProtocol.enviarTrama(out, "POLL#" + (centralConectada ? "1" : "0") + "#" + nz(ultimoAckCentral));
+                    String tramaPoll = "POLL#" + (centralConectada ? "1" : "0") + "#" + nz(ultimoAckCentral);
+                    if (!claveActivaEnMotor.isEmpty()) {
+                        tramaPoll = WireProtocol.cifrar(tramaPoll, claveActivaEnMotor);
+                    }
+                    WireProtocol.enviarTrama(out, tramaPoll);
 
                     try {
-                        String respuesta = WireProtocol.leerTrama(in);
+                        String respuestaBruta = WireProtocol.leerTrama(in);
+                        String respuesta = WireProtocol.esTramaCifrada(respuestaBruta) && !claveActivaEnMotor.isEmpty()
+                                ? WireProtocol.descifrar(respuestaBruta, claveActivaEnMotor)
+                                : respuestaBruta;
                         if ("KO".equals(respuesta)) {
                             marcarCaida();
                         } else {
                             procesarEstado(respuesta);
                         }
                     } catch (SocketTimeoutException timeout) {
-                        // El motor no ha respondido al POLL: se mantiene el enlace, pero
-                        // desde este momento la estación se considera averiada.
                         marcarCaida();
                     }
                 }
@@ -707,9 +1023,13 @@ public final class WM_WS_M {
         String ubicacion;
         double caudal;
         long intervaloMs = 1_000L;
+        String urlRegistry;
+        String dirEstado;
 
         static Parametros cargar(String[] args) {
             Parametros p = new Parametros();
+            p.urlRegistry = env("WM_REGISTRY_URL", "https://localhost:8443").trim();
+            p.dirEstado = env("WM_WS_STATE_DIR", "data").trim();
             if (args.length >= 6) {
                 p.puertoMotor = entero(args[0], "puerto del motor");
                 p.ipCentral = args[1].trim();
@@ -718,12 +1038,13 @@ public final class WM_WS_M {
                 p.ubicacion = args[4].trim();
                 p.caudal = decimal(args[5], "caudal");
                 if (args.length >= 7) p.intervaloMs = entero(args[6], "intervalo de estado");
+                if (args.length >= 8) p.urlRegistry = args[7].trim();
             } else {
                 p.puertoMotor = entero(env("WM_MONITOR_PORT", "6000"), "WM_MONITOR_PORT");
                 p.ipCentral = env("WM_CENTRAL_HOST", "localhost").trim();
                 p.puertoCentral = entero(env("WM_CENTRAL_PORT", "5000"), "WM_CENTRAL_PORT");
                 p.idWs = entero(env("WM_WS_ID", "1"), "WM_WS_ID");
-                p.ubicacion = env("WM_WS_LOCATION", "Jardín principal").trim();
+                p.ubicacion = env("WM_WS_LOCATION", "Alicante, ES").trim();
                 p.caudal = decimal(env("WM_WS_FLOW", "10.0"), "WM_WS_FLOW");
                 p.intervaloMs = entero(env("WM_STATUS_INTERVAL_MS", "1000"), "WM_STATUS_INTERVAL_MS");
             }
@@ -738,7 +1059,7 @@ public final class WM_WS_M {
             return p;
         }
 
-        private static String env(String nombre, String porDefecto) {
+        static String env(String nombre, String porDefecto) {
             String v = System.getenv(nombre);
             return v == null || v.trim().isEmpty() ? porDefecto : v;
         }

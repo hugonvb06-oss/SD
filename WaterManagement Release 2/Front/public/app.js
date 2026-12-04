@@ -49,12 +49,18 @@ function pintarEstaciones(estaciones) {
     const estado = (ws.estado || 'DESCONECTADA').toUpperCase();
     const etiqueta = ETIQUETAS_ESTADO[estado] || estado;
     const litros = (ws.litros == null ? 0 : Number(ws.litros)).toFixed(2);
+    const registrada = Boolean(ws.registrada);
+    const claveRevocada = Boolean(ws.claveRevocada);
+    const alertaClima = Boolean(ws.alertaClima);
+    const motivoClima = ws.motivoClima || '';
     return `
       <div class="tarjeta ${estado}">
         <div class="id">WS ${escapar(ws.idWs)}</div>
         <div class="ubicacion">${escapar(ws.ubicacion)}</div>
         <div class="estado">${escapar(etiqueta)}</div>
         <div class="meta">Volumen: ${litros} L</div>
+        <div class="meta">Registry: ${registrada ? 'alta' : 'no registrada'} · Clave: ${claveRevocada ? 'revocada' : 'activa'}</div>
+        <div class="meta">Clima: ${alertaClima ? 'ALERTA' : 'OK'}${motivoClima ? ' · ' + escapar(motivoClima) : ''}</div>
         <div class="meta">Última conexión: ${escapar(ws.ultimaConexion) || '—'}</div>
       </div>`;
   }).join('');
@@ -108,6 +114,22 @@ function pintarClima(clima) {
   }).join('');
 }
 
+function pintarAuditoria(eventos) {
+  const cuerpo = document.getElementById('auditoria');
+  if (!eventos || eventos.length === 0) {
+    cuerpo.innerHTML = '<tr><td colspan="5" class="vacio">Sin eventos de auditoría.</td></tr>';
+    return;
+  }
+  cuerpo.innerHTML = eventos.map((ev) => `
+    <tr>
+      <td>${escapar(ev.fechaHora)}</td>
+      <td>${escapar(ev.actor)}</td>
+      <td>${escapar(ev.ipOrigen)}</td>
+      <td>${escapar(ev.accion)}</td>
+      <td>${escapar(ev.descripcion)}</td>
+    </tr>`).join('');
+}
+
 async function cargar() {
   try {
     const respuesta = await fetch(`${API_BASE}/api/resumen`);
@@ -120,6 +142,7 @@ async function cargar() {
     pintarOperarios(datos.operarios);
     pintarRiegos(datos.riegos);
     pintarClima(datos.clima);
+    pintarAuditoria(datos.auditoria);
   } catch (error) {
     pintarEstadoConexion(false, error.message);
   }

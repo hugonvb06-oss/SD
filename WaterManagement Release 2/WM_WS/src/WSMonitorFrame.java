@@ -7,14 +7,11 @@ import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
-import javax.swing.JTextField;
-import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.border.EmptyBorder;
 import java.awt.BorderLayout;
 import java.awt.Color;
-import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
@@ -26,10 +23,10 @@ import java.awt.event.WindowEvent;
 import java.util.Locale;
 
 /**
- * Interfaz gráfica de WM_WS_M (monitor de la estación).
+ * Interfaz gráfica de WM_WS_M (monitor de la estación - Release 2).
  *
- * Muestra el estado que la central verá para esta WS y permite iniciar un riego
- * local, bloquear, activar o parar la estación sin usar la consola.
+ * Incluye botones para darse de alta/baja en WM_Registry por HTTPS y para
+ * reautenticarse ante WM_Central cuando las claves simétricas son restauradas/revocadas.
  */
 final class WSMonitorFrame extends JFrame {
 
@@ -51,6 +48,7 @@ final class WSMonitorFrame extends JFrame {
     private final JLabel etiquetaUbicacion = new JLabel(" ");
     private final JLabel etiquetaVolumen = new JLabel("Volumen acumulado: 0.00 L");
     private final JLabel etiquetaDetalle = new JLabel(" ");
+    private final JLabel etiquetaSeguridad = new JLabel(" ");
     private final JLabel etiquetaCentral = new JLabel("CENTRAL: sin conexión");
     private final JLabel etiquetaMotor = new JLabel("MOTOR: desconectado");
     private final JLabel etiquetaMensaje = new JLabel("Listo.");
@@ -60,7 +58,7 @@ final class WSMonitorFrame extends JFrame {
     private boolean parpadeo;
 
     WSMonitorFrame(WM_WS_M monitor) {
-        super("WM_WS_M - Monitor de estación");
+        super("WM_WS_M (Release 2) - Monitor de estación");
         this.monitor = monitor;
 
         setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
@@ -79,9 +77,9 @@ final class WSMonitorFrame extends JFrame {
         add(controles(), BorderLayout.SOUTH);
 
         Rectangle pantalla = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
-        setSize(Math.min(720, Math.max(560, pantalla.width - 80)),
-                Math.min(520, Math.max(400, pantalla.height - 80)));
-        setMinimumSize(new Dimension(520, 380));
+        setSize(Math.min(780, Math.max(600, pantalla.width - 80)),
+                Math.min(580, Math.max(440, pantalla.height - 80)));
+        setMinimumSize(new Dimension(580, 420));
         setLocationRelativeTo(null);
 
         refrescar();
@@ -97,8 +95,8 @@ final class WSMonitorFrame extends JFrame {
         panel.setBackground(FONDO_PANEL);
         panel.setBorder(new EmptyBorder(12, 18, 12, 18));
 
-        JLabel titulo = new JLabel("WM_WS_M - Monitor de estación");
-        titulo.setFont(new Font("SansSerif", Font.BOLD, 22));
+        JLabel titulo = new JLabel("WM_WS_M · Monitor de estación (Release 2)");
+        titulo.setFont(new Font("SansSerif", Font.BOLD, 21));
         titulo.setForeground(TEXTO);
 
         etiquetaUbicacion.setFont(new Font("SansSerif", Font.PLAIN, 12));
@@ -119,7 +117,7 @@ final class WSMonitorFrame extends JFrame {
         tarjeta.setOpaque(true);
         tarjeta.setBorder(BorderFactory.createCompoundBorder(
                 BorderFactory.createLineBorder(new Color(0, 0, 0, 90), 1, true),
-                new EmptyBorder(22, 24, 22, 24)));
+                new EmptyBorder(20, 24, 20, 24)));
 
         etiquetaEstado.setFont(new Font("SansSerif", Font.BOLD, 34));
         etiquetaEstado.setForeground(Color.WHITE);
@@ -127,6 +125,8 @@ final class WSMonitorFrame extends JFrame {
         etiquetaVolumen.setForeground(Color.WHITE);
         etiquetaDetalle.setFont(new Font("SansSerif", Font.PLAIN, 13));
         etiquetaDetalle.setForeground(Color.WHITE);
+        etiquetaSeguridad.setFont(new Font("SansSerif", Font.BOLD, 12));
+        etiquetaSeguridad.setForeground(Color.WHITE);
 
         etiquetaCentral.setFont(new Font("SansSerif", Font.BOLD, 13));
         etiquetaCentral.setForeground(Color.WHITE);
@@ -138,6 +138,7 @@ final class WSMonitorFrame extends JFrame {
         centro.add(etiquetaEstado);
         centro.add(etiquetaVolumen);
         centro.add(etiquetaDetalle);
+        centro.add(etiquetaSeguridad);
 
         JPanel enlaces = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
         enlaces.setOpaque(false);
@@ -169,19 +170,81 @@ final class WSMonitorFrame extends JFrame {
         JButton parar = new JButton("Parar riego");
         parar.addActionListener(e -> enviarComando("STOP_IRRIGATION", "parada"));
 
-        JPanel botones = new JPanel(new GridLayout(1, 4, 8, 0));
-        botones.setOpaque(false);
-        botones.add(regar);
-        botones.add(bloquear);
-        botones.add(activar);
-        botones.add(parar);
+        JButton altaRegistry = new JButton("Alta en WM_Registry (HTTPS)");
+        altaRegistry.addActionListener(e -> altaEnRegistry());
+        JButton reautenticar = new JButton("Reautenticar en Central");
+        reautenticar.addActionListener(e -> reautenticarCentral());
+        JButton bajaRegistry = new JButton("Baja en WM_Registry");
+        bajaRegistry.addActionListener(e -> bajaEnRegistry());
+
+        JPanel fila1 = new JPanel(new GridLayout(1, 4, 8, 0));
+        fila1.setOpaque(false);
+        fila1.add(regar);
+        fila1.add(bloquear);
+        fila1.add(activar);
+        fila1.add(parar);
+
+        JPanel fila2 = new JPanel(new GridLayout(1, 3, 8, 0));
+        fila2.setOpaque(false);
+        fila2.add(altaRegistry);
+        fila2.add(reautenticar);
+        fila2.add(bajaRegistry);
+
+        JPanel todasFilas = new JPanel(new GridLayout(2, 1, 0, 6));
+        todasFilas.setOpaque(false);
+        todasFilas.add(fila1);
+        todasFilas.add(fila2);
 
         etiquetaMensaje.setForeground(ATENUADO);
         etiquetaMensaje.setFont(new Font("SansSerif", Font.PLAIN, 12));
 
-        panel.add(botones, BorderLayout.NORTH);
+        panel.add(todasFilas, BorderLayout.NORTH);
         panel.add(etiquetaMensaje, BorderLayout.SOUTH);
         return panel;
+    }
+
+    private void altaEnRegistry() {
+        etiquetaMensaje.setText("Conectando por HTTPS con WM_Registry...");
+        new Thread(() -> {
+            String err = monitor.registrarEnRegistry();
+            SwingUtilities.invokeLater(() -> {
+                if (err != null) {
+                    JOptionPane.showMessageDialog(this, err, "WM_Registry", JOptionPane.WARNING_MESSAGE);
+                    etiquetaMensaje.setText(err);
+                } else {
+                    etiquetaMensaje.setText("Alta en WM_Registry completada; credencial recibida.");
+                }
+                refrescar();
+            });
+        }, "wm-ws-gui-registry-put").start();
+    }
+
+    private void bajaEnRegistry() {
+        int op = JOptionPane.showConfirmDialog(this,
+                "¿Dar de baja la estación en WM_Registry? Se invalidará su credencial.",
+                "Baja en WM_Registry", JOptionPane.YES_NO_OPTION);
+        if (op != JOptionPane.YES_OPTION) return;
+        new Thread(() -> {
+            String err = monitor.darDeBajaEnRegistry();
+            SwingUtilities.invokeLater(() -> {
+                if (err != null) {
+                    JOptionPane.showMessageDialog(this, err, "WM_Registry", JOptionPane.WARNING_MESSAGE);
+                } else {
+                    etiquetaMensaje.setText("Estación dada de baja en WM_Registry.");
+                }
+                refrescar();
+            });
+        }, "wm-ws-gui-registry-delete").start();
+    }
+
+    private void reautenticarCentral() {
+        String err = monitor.reautenticarConCentral();
+        if (err != null) {
+            JOptionPane.showMessageDialog(this, err, "WM_WS_M", JOptionPane.WARNING_MESSAGE);
+        } else {
+            etiquetaMensaje.setText("Reautenticando con WM_Central para obtener nueva clave simétrica...");
+        }
+        refrescar();
     }
 
     private void refrescar() {
@@ -194,17 +257,23 @@ final class WSMonitorFrame extends JFrame {
         estado = estadoEfectivo(vista);
 
         etiquetaUbicacion.setText("WS " + vista.idWs + "  ·  " + vista.ubicacion
-                + "  ·  Caudal nominal " + fmt(vista.caudalNominal) + " L/min");
+                + "  ·  Caudal nominal " + fmt(vista.caudalNominal) + " L/min  ·  Registry " + vista.urlRegistry);
         etiquetaEstado.setText(etiquetaEstado(estado));
         etiquetaVolumen.setText(String.format(Locale.ROOT, "Volumen acumulado: %.2f L", vista.litros));
-        etiquetaCentral.setText(vista.centralConectada ? "CENTRAL: conectada" : "CENTRAL: sin conexión");
+        etiquetaSeguridad.setText("Seguridad: " + (vista.mensajeSeguridad == null ? "-" : vista.mensajeSeguridad));
+        etiquetaCentral.setText(vista.centralConectada
+                ? "CENTRAL: conectada (AES-256-GCM)" : "CENTRAL: sin conexión");
         etiquetaCentral.setForeground(vista.centralConectada ? new Color(0x81C784) : new Color(0xE57373));
         etiquetaMotor.setText("MOTOR: " + (!vista.motorConectado ? "desconectado"
                 : vista.motorSinRespuesta ? "sin respuesta" : "OK"));
         etiquetaMotor.setForeground(vista.motorConectado && !vista.motorSinRespuesta
                 ? new Color(0x81C784) : new Color(0xE57373));
 
-        if ("REGANDO".equalsIgnoreCase(vista.estadoMotor)) {
+        if (vista.claveRevocada) {
+            etiquetaDetalle.setText("Clave simétrica revocada por WM_Central. Pulse 'Reautenticar en Central'.");
+        } else if (!vista.tieneCredencial) {
+            etiquetaDetalle.setText("Estación no registrada. Pulse 'Alta en WM_Registry (HTTPS)'.");
+        } else if ("REGANDO".equalsIgnoreCase(vista.estadoMotor)) {
             etiquetaDetalle.setText(String.format(Locale.ROOT,
                     "Caudal: %.2f L/min  ·  Operario: %s  ·  Tiempo: %d s",
                     vista.caudalLMin, vista.idOperario > 0 ? String.valueOf(vista.idOperario) : "-",
@@ -222,6 +291,7 @@ final class WSMonitorFrame extends JFrame {
     }
 
     private String estadoEfectivo(WM_WS_M.VistaMonitor vista) {
+        if (vista.claveRevocada) return "FUERA_SERVICIO";
         if (!vista.centralConectada) return "DESCONECTADA";
         if (!vista.motorConectado || vista.motorSinRespuesta
                 || "FUGA".equalsIgnoreCase(vista.estadoMotor)) return "FUGA";

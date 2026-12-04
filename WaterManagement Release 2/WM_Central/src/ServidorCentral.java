@@ -11,7 +11,7 @@ import java.util.Scanner;
 import javax.swing.SwingUtilities;
 
 /**
- * Punto de entrada de WM_Central.
+ * Punto de entrada de WM_Central (Release 2).
  *
  * Parámetros (argumentos o variables de entorno):
  *   puerto socket   argumento 1 / WM_CENTRAL_PORT   (por defecto 5000)
@@ -48,8 +48,6 @@ public final class ServidorCentral {
         CentralService central = null;
         try {
             db = new BaseDatos(dbPath);
-            // Tras reiniciar CENTRAL ninguna WS se considera disponible hasta que su
-            // monitor vuelva a conectar y envíe su primer estado.
             db.desconectarTodasWS();
             central = new CentralService(db, kafkaHost, kafkaPort);
             central.iniciar();
@@ -61,19 +59,18 @@ public final class ServidorCentral {
                 baseDatos.close();
             }, "wm-central-shutdown"));
 
-            System.out.println("\n==================== WM_CENTRAL ====================");
-            System.out.println("Socket para monitores WS : puerto " + socketPort);
+            System.out.println("\n==================== WM_CENTRAL (RELEASE 2) ====================");
+            System.out.println("Socket para monitores WS : puerto " + socketPort + " (cifrado AES-256-GCM)");
             System.out.println("Kafka bootstrap          : " + kafkaHost + ":" + kafkaPort);
             System.out.println("SQLite                   : " + dbPath);
-            System.out.println("WS autorizadas           : " + env("WM_WS_ALLOWED_IDS", "(todas las válidas)"));
-            System.out.println("====================================================");
+            System.out.println("WS autorizadas           : " + env("WM_WS_ALLOWED_IDS", "(dadas de alta en WM_Registry)"));
+            System.out.println("================================================================");
 
             boolean grafico = false;
             if (UiSupport.guiEnabled()) {
                 grafico = lanzarInterfaz(servicio, socketPort, kafkaHost, kafkaPort, dbPath);
             }
             if (!grafico) {
-                // Sin escritorio (Docker, servidores) se mantiene el panel y el menú de consola.
                 central.mostrarPanel(true);
                 iniciarPanel(central);
                 iniciarConsolaAdmin(central);
@@ -82,7 +79,7 @@ public final class ServidorCentral {
             try (ServerSocket server = new ServerSocket()) {
                 server.setReuseAddress(true);
                 server.bind(new InetSocketAddress(socketPort));
-                System.out.println("CENTRAL iniciado. Esperando conexiones de monitores WS...");
+                System.out.println("CENTRAL iniciado. Esperando conexiones autenticadas de monitores WS...");
                 while (true) {
                     Socket socket = server.accept();
                     socket.setKeepAlive(true);
@@ -146,7 +143,8 @@ public final class ServidorCentral {
                     System.out.println("\n--- ADMIN CENTRAL (0 vuelve a mostrar el menú; no apaga CENTRAL) ---");
                     System.out.println("1. Mostrar panel   | 2. Registrar operario | 3. Mostrar operarios");
                     System.out.println("4. Iniciar riego   | 5. Bloquear WS (0=todas) | 6. Activar WS (0=todas)");
-                    System.out.println("7. Parar riego (0=todas) | 0. Mostrar menú de nuevo");
+                    System.out.println("7. Parar riego (0=todas) | 8. Restaurar/revocar claves WS (0=todas)");
+                    System.out.println("9. Ver registro de auditoría | 0. Mostrar menú de nuevo");
                     System.out.print("Opción: ");
                     if (!in.hasNextLine()) return;
                     String option = in.nextLine().trim();
@@ -158,8 +156,8 @@ public final class ServidorCentral {
                             if (!in.hasNextLine()) return;
                             String name = in.nextLine().trim();
                             System.out.println(central.registrarOperario(id, name)
-                                    ? "Operario registrado."
-                                    : "No se pudo registrar (ID duplicado o datos inválidos).");
+                                     ? "Operario registrado."
+                                     : "No se pudo registrar (ID duplicado o datos inválidos).");
                             break;
                         case "3":
                             List<Map<String,Object>> operators = central.listarOperarios();
@@ -182,6 +180,19 @@ public final class ServidorCentral {
                             break;
                         case "7":
                             central.adminOrden("STOP_IRRIGATION", enteroNoNegativo(in, "ID de WS (0=todas conectadas): "));
+                            break;
+                        case "8":
+                            int wsRev = enteroNoNegativo(in, "ID de WS cuyas claves desea restaurar/revocar (0=todas): ");
+                            central.restaurarClavesWS(wsRev);
+                            break;
+                        case "9":
+                            List<Map<String, Object>> eventos = central.listarAuditoria(30);
+                            if (eventos.isEmpty()) System.out.println("No hay eventos de auditoría.");
+                            for (Map<String, Object> ev : eventos) {
+                                System.out.printf("[%s] QUIEN=%s | DESDE=%s | ACCION=%s | %s%n",
+                                        ev.get("fechaHora"), ev.get("actor"), ev.get("ipOrigen"),
+                                        ev.get("accion"), ev.get("descripcion"));
+                            }
                             break;
                         case "0": System.out.println("CENTRAL sigue activo."); break;
                         default: System.out.println("Opción no válida.");

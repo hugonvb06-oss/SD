@@ -75,6 +75,7 @@ public final class ApiCentral {
         conexion = DriverManager.getConnection("jdbc:sqlite:" + rutaBd);
         try (Statement s = conexion.createStatement()) {
             s.execute("PRAGMA busy_timeout=5000");
+            s.execute("PRAGMA journal_mode=WAL");
             s.execute("CREATE TABLE IF NOT EXISTS AlertaClima ("
                     + "ciudad TEXT PRIMARY KEY,"
                     + "alerta INTEGER NOT NULL DEFAULT 0,"
@@ -82,7 +83,20 @@ public final class ApiCentral {
                     + "temperatura REAL,"
                     + "lluvia INTEGER NOT NULL DEFAULT 0,"
                     + "actualizado TEXT)");
+            s.execute("CREATE TABLE IF NOT EXISTS Auditoria ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "fecha_hora TEXT NOT NULL, "
+                    + "actor TEXT NOT NULL, "
+                    + "ip_origen TEXT NOT NULL, "
+                    + "accion TEXT NOT NULL, "
+                    + "descripcion TEXT NOT NULL)");
         }
+        asegurarColumna("WS", "credencial_hash", "TEXT");
+        asegurarColumna("WS", "registrada", "INTEGER NOT NULL DEFAULT 0");
+        asegurarColumna("WS", "clave_simetrica", "TEXT");
+        asegurarColumna("WS", "clave_revocada", "INTEGER NOT NULL DEFAULT 0");
+        asegurarColumna("WS", "alerta_clima", "INTEGER NOT NULL DEFAULT 0");
+        asegurarColumna("WS", "motivo_clima", "TEXT");
 
         servidor = HttpServer.create(new InetSocketAddress(puerto), 0);
         servidor.createContext("/api/estaciones", this::estaciones);
@@ -91,10 +105,25 @@ public final class ApiCentral {
         servidor.createContext("/api/clima", this::clima);
         servidor.createContext("/api/resumen", this::resumen);
         servidor.createContext("/api/alerta", this::alerta);
+        servidor.createContext("/api/auditoria", this::auditoria);
         servidor.setExecutor(Executors.newFixedThreadPool(8));
 
         // Productor Kafka para alertas: opcional y no bloqueante para el arranque.
         this.productorAlertas = alertasKafkaHabilitadas() ? crearProductorAlertas() : null;
+    }
+
+    private void asegurarColumna(String tabla, String columna, String definicion) throws Exception {
+        boolean encontrada = false;
+        try (Statement s = conexion.createStatement(); ResultSet rs = s.executeQuery("PRAGMA table_info(" + tabla + ")")) {
+            while (rs.next()) if (columna.equalsIgnoreCase(rs.getString("name"))) encontrada = true;
+        }
+        if (!encontrada) {
+            try (Statement s = conexion.createStatement()) {
+                s.execute("ALTER TABLE " + tabla + " ADD COLUMN " + columna + " " + definicion);
+            } catch (Exception e) {
+                System.err.println("API_Central: no se pudo añadir la columna " + columna + ": " + e.getMessage());
+            }
+        }
     }
 
     public void iniciar() {
@@ -119,6 +148,22 @@ public final class ApiCentral {
         manejar(ex, "GET", () -> responder(ex, 200, leerClima()));
     }
 
+    private void auditoria(HttpExchange ex) throws IOException {
+        manejar(ex, "GET", () -> {
+            int limite = 100;
+            String consulta = ex.getRequestURI().getQuery();
+            if (consulta != null) {
+                for (String par : consulta.split("&")) {
+                    if (par.startsWith("limite=")) {
+                        try { limite = Integer.parseInt(par.substring("limite=".length()).trim()); }
+                        catch (NumberFormatException ignorada) { }
+                    }
+                }
+            }
+            responder(ex, 200, leerAuditoria(limite));
+        });
+    }
+
     private void resumen(HttpExchange ex) throws IOException {
         manejar(ex, "GET", () -> {
             Map<String, Object> resumen = new LinkedHashMap<>();
@@ -126,6 +171,7 @@ public final class ApiCentral {
             resumen.put("operarios", leerOperarios());
             resumen.put("riegos", leerRiegos());
             resumen.put("clima", leerClima());
+            resumen.put("auditoria", leerAuditoria(20));
             responder(ex, 200, resumen);
         });
     }
@@ -161,9 +207,10 @@ public final class ApiCentral {
 
     private synchronized List<Map<String, Object>> leerEstaciones() {
         List<Map<String, Object>> items = new ArrayList<>();
-        try (Statement s = conexion.createStatement();
-             ResultSet rs = s.executeQuery(
-                     "SELECT id_ws, ubicacion, estado, cant_agua, ultima_conexion FROM WS ORDER BY id_ws")) {
+        String sql = "SELECT id_ws, ubicacion, estado, cant_agua, ultima_conexion, "
+                + "credencial_hash, registrada, clave_revocada, alerta_clima, motivo_clima "
+                + "FROM WS ORDER BY id_ws";
+        try (Statement s = conexion.createStatement(); ResultSet rs = s.executeQuery(sql)) {
             while (rs.next()) {
                 Map<String, Object> m = new LinkedHashMap<>();
                 m.put("idWs", rs.getInt("id_ws"));
@@ -171,10 +218,38 @@ public final class ApiCentral {
                 m.put("estado", rs.getString("estado"));
                 m.put("litros", rs.getDouble("cant_agua"));
                 m.put("ultimaConexion", rs.getString("ultima_conexion"));
+                m.put("registrada", rs.getInt("registrada") == 1);
+                m.put("claveRevocada", rs.getInt("clave_revocada") == 1);
+                m.put("alertaClima", rs.getInt("alerta_clima") == 1);
+                m.put("motivoClima", rs.getString("motivo_clima"));
                 items.add(m);
             }
         } catch (Exception e) {
             System.err.println("API_Central: error leyendo WS: " + e.getMessage());
+        }
+        return items;
+    }
+
+    private synchronized List<Map<String, Object>> leerAuditoria(int limite) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        String sql = "SELECT id, fecha_hora, actor, ip_origen, accion, descripcion "
+                + "FROM Auditoria ORDER BY id DESC LIMIT ?";
+        try (PreparedStatement ps = conexion.prepareStatement(sql)) {
+            ps.setInt(1, Math.max(1, Math.min(500, limite)));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("id", rs.getInt("id"));
+                    m.put("fechaHora", rs.getString("fecha_hora"));
+                    m.put("actor", rs.getString("actor"));
+                    m.put("ipOrigen", rs.getString("ip_origen"));
+                    m.put("accion", rs.getString("accion"));
+                    m.put("descripcion", rs.getString("descripcion"));
+                    items.add(m);
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("API_Central: error leyendo auditoría: " + e.getMessage());
         }
         return items;
     }

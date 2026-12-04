@@ -22,11 +22,7 @@ import java.awt.event.WindowEvent;
 import java.util.Locale;
 
 /**
- * Interfaz gráfica de WM_WS_E (motor de la estación).
- *
- * Muestra el estado real del motor, el volumen acumulado y el informe pendiente,
- * y permite simular una avería KO o un motor sin respuesta para demostrar la
- * resiliencia del sistema sin usar la consola.
+ * Interfaz gráfica de WM_WS_E (motor de la estación - Release 2).
  */
 final class WSEngineFrame extends JFrame {
 
@@ -58,7 +54,7 @@ final class WSEngineFrame extends JFrame {
     private boolean parpadeo;
 
     WSEngineFrame(WM_WS_E motor) {
-        super("WM_WS_E - Motor de estación");
+        super("WM_WS_E (Release 2) - Motor de estación");
         this.motor = motor;
 
         setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
@@ -94,8 +90,8 @@ final class WSEngineFrame extends JFrame {
         panel.setBackground(FONDO_PANEL);
         panel.setBorder(new EmptyBorder(12, 18, 12, 18));
 
-        JLabel titulo = new JLabel("WM_WS_E - Motor de estación");
-        titulo.setFont(new Font("SansSerif", Font.BOLD, 22));
+        JLabel titulo = new JLabel("WM_WS_E · Motor de estación (Release 2)");
+        titulo.setFont(new Font("SansSerif", Font.BOLD, 21));
         titulo.setForeground(TEXTO);
 
         etiquetaCabecera.setFont(new Font("SansSerif", Font.PLAIN, 12));
@@ -210,6 +206,7 @@ final class WSEngineFrame extends JFrame {
         etiquetaPendiente.setText(vista.idSolicitudPendiente == null ? " "
                 : "Informe final pendiente de confirmar: " + vista.idSolicitudPendiente);
         etiquetaEnlace.setText("MONITOR: " + (vista.monitorConectado ? "conectado" : "desconectado")
+                + "   ·   Cifrado: " + (vista.cifradoActivo ? "AES-256-GCM" : "en espera")
                 + "   ·   KO: " + (vista.averia ? "SÍ" : "no")
                 + "   ·   Sin respuesta: " + (vista.sinRespuesta ? "SÍ" : "no"));
         etiquetaEnlace.setForeground(vista.monitorConectado && !vista.averia && !vista.sinRespuesta
@@ -217,7 +214,7 @@ final class WSEngineFrame extends JFrame {
 
         botonAveria.setText(vista.averia ? "Resolver avería KO" : "Simular avería KO");
         botonSinRespuesta.setText(vista.sinRespuesta ? "Restablecer respuesta" : "Motor sin respuesta");
-        etiquetaMensaje.setText("Volumen persistido en disco; no se pierde al reiniciar el motor.");
+        etiquetaMensaje.setText("Volumen persistido en disco; canal cifrado con clave simétrica de la WS.");
 
         switch (estado) {
             case "ACTIVADA": tarjeta.setBackground(VERDE); break;

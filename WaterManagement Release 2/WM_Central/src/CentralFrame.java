@@ -36,13 +36,11 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Panel gráfico de WM_Central.
+ * Panel gráfico de WM_Central (Release 2).
  *
- * Cada estación se muestra como una tarjeta con el color exigido:
- * Available (verde), Watering (verde parpadeante, con caudal, volumen acumulado y
- * operario), Leak (rojo), Out of Service (naranja) y Disconnected (gris).
- * El panel administrativo permite registrar operarios, iniciar riegos y enviar
- * órdenes de bloqueo, activación y parada sin usar la consola.
+ * Muestra cada estación con su estado y color exigido, el estado del registro/clave
+ * simétrica y las alertas climáticas de WM_W. Incluye el botón para restaurar/revocar
+ * claves de una WS y el visor del registro estructurado de auditoría.
  */
 final class CentralFrame extends JFrame {
 
@@ -71,12 +69,13 @@ final class CentralFrame extends JFrame {
     private final JTextField campoWsRiego = new JTextField("0", 6);
     private final JTextField campoDuracionRiego = new JTextField("10", 6);
     private final JTextField campoWsControl = new JTextField("0", 6);
+    private final JTextField campoWsClaves = new JTextField("0", 6);
 
     private boolean parpadeo;
     private boolean vaciaMostrada;
 
     CentralFrame(CentralService central, int puertoSocket, String anfitrionKafka, int puertoKafka, String rutaBd) {
-        super("WM_Central - Panel de estaciones");
+        super("WM_Central (Release 2) - Panel de estaciones");
         this.central = central;
 
         setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
@@ -104,9 +103,9 @@ final class CentralFrame extends JFrame {
         etiquetaVacia.setFont(new Font("SansSerif", Font.PLAIN, 15));
 
         Rectangle pantalla = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
-        setSize(Math.min(1180, Math.max(900, pantalla.width - 40)),
-                Math.min(760, Math.max(520, pantalla.height - 40)));
-        setMinimumSize(new Dimension(860, 500));
+        setSize(Math.min(1220, Math.max(920, pantalla.width - 40)),
+                Math.min(780, Math.max(540, pantalla.height - 40)));
+        setMinimumSize(new Dimension(880, 520));
         setLocationRelativeTo(null);
 
         refrescar();
@@ -117,15 +116,13 @@ final class CentralFrame extends JFrame {
         }).start();
     }
 
-    // ------------------------------------------------------------------ Layout
-
     private JComponent cabecera(int puertoSocket, String anfitrionKafka, int puertoKafka, String rutaBd) {
         JPanel panel = new JPanel(new BorderLayout(16, 0));
         panel.setBackground(FONDO_PANEL);
         panel.setBorder(new EmptyBorder(12, 18, 12, 18));
 
-        JLabel titulo = new JLabel("WM_Central");
-        titulo.setFont(new Font("SansSerif", Font.BOLD, 24));
+        JLabel titulo = new JLabel("WM_Central · Release 2 (AES-256-GCM + Registry + Clima)");
+        titulo.setFont(new Font("SansSerif", Font.BOLD, 21));
         titulo.setForeground(TEXTO);
 
         JLabel subtitulo = new JLabel("Socket " + puertoSocket + "  ·  Kafka " + anfitrionKafka + ":" + puertoKafka
@@ -166,7 +163,7 @@ final class CentralFrame extends JFrame {
         panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
         panel.setBackground(FONDO_PANEL);
         panel.setBorder(new EmptyBorder(12, 12, 12, 12));
-        panel.setPreferredSize(new Dimension(340, 0));
+        panel.setPreferredSize(new Dimension(350, 0));
 
         JButton botonRegistrar = new JButton("Registrar operario");
         botonRegistrar.addActionListener(e -> registrarOperario());
@@ -176,9 +173,8 @@ final class CentralFrame extends JFrame {
         JPanel formularioOperarios = formulario(
                 etiqueta("ID:"), campoIdOperario,
                 etiqueta("Nombre:"), campoNombreOperario);
-        JPanel botonesOperarios = botones(botonRegistrar, botonVerOperarios);
-        panel.add(seccion("Operarios", formularioOperarios, botonesOperarios));
-        panel.add(Box.createVerticalStrut(10));
+        panel.add(seccion("Operarios", formularioOperarios, botones(botonRegistrar, botonVerOperarios)));
+        panel.add(Box.createVerticalStrut(8));
 
         JButton botonRegar = new JButton("Iniciar riego");
         botonRegar.addActionListener(e -> iniciarRiego());
@@ -186,7 +182,7 @@ final class CentralFrame extends JFrame {
                 etiqueta("WS (0 = todas):"), campoWsRiego,
                 etiqueta("Duración (s):"), campoDuracionRiego);
         panel.add(seccion("Riego administrativo", formularioRiego, botones(botonRegar)));
-        panel.add(Box.createVerticalStrut(10));
+        panel.add(Box.createVerticalStrut(8));
 
         JButton botonBloquear = new JButton("Bloquear");
         botonBloquear.addActionListener(e -> enviarControl("BLOCK_WS", "bloqueo"));
@@ -197,7 +193,16 @@ final class CentralFrame extends JFrame {
         JPanel formularioControl = formulario(etiqueta("WS (0 = todas):"), campoWsControl);
         panel.add(seccion("Control de estaciones", formularioControl,
                 botones(botonBloquear, botonActivar, botonParar)));
-        panel.add(Box.createVerticalStrut(10));
+        panel.add(Box.createVerticalStrut(8));
+
+        JButton botonRestaurarClave = new JButton("Restaurar / revocar claves");
+        botonRestaurarClave.addActionListener(e -> restaurarClaves());
+        JButton botonAuditoria = new JButton("Ver auditoría");
+        botonAuditoria.addActionListener(e -> mostrarAuditoria());
+        JPanel formularioClaves = formulario(etiqueta("WS (0 = todas):"), campoWsClaves);
+        panel.add(seccion("Seguridad y Auditoría", formularioClaves,
+                botones(botonRestaurarClave, botonAuditoria)));
+        panel.add(Box.createVerticalStrut(8));
 
         JButton botonActualizar = new JButton("Actualizar panel");
         botonActualizar.addActionListener(e -> {
@@ -207,8 +212,8 @@ final class CentralFrame extends JFrame {
         panel.add(seccion("Vista", botones(botonActualizar)));
 
         panel.add(Box.createVerticalGlue());
-        JLabel sugerencia = new JLabel("<html><div style='width:280px'>Las órdenes se entregan a la "
-                + "estación en la siguiente comprobación de estado (1 s).</div></html>");
+        JLabel sugerencia = new JLabel("<html><div style='width:290px'>Al restaurar claves se borra la clave "
+                + "simétrica de la WS y pasa a Out of Service hasta que WM_WS_M se reautentique.</div></html>");
         sugerencia.setForeground(ATENUADO);
         sugerencia.setFont(new Font("SansSerif", Font.PLAIN, 11));
         sugerencia.setAlignmentX(Component.LEFT_ALIGNMENT);
@@ -289,8 +294,6 @@ final class CentralFrame extends JFrame {
         return etiqueta;
     }
 
-    // ------------------------------------------------------------------ Refresco
-
     private void refrescarAhora() {
         refrescar();
     }
@@ -341,8 +344,6 @@ final class CentralFrame extends JFrame {
         panelEstaciones.repaint();
     }
 
-    // ------------------------------------------------------------------ Acciones
-
     private void registrarOperario() {
         int id = leerEntero(campoIdOperario, "ID de operario", true);
         if (id < 0) return;
@@ -386,6 +387,50 @@ final class CentralFrame extends JFrame {
         dialogo.setVisible(true);
     }
 
+    private void restaurarClaves() {
+        int idWs = leerEntero(campoWsClaves, "ID de WS", false);
+        if (idWs < 0) return;
+        boolean ok = central.restaurarClavesWS(idWs);
+        if (ok) {
+            estado("Clave simétrica restaurada/revocada para "
+                    + (idWs == 0 ? "todas las WS" : "WS " + idWs)
+                    + "; pasa a Out of Service hasta reautenticarse.");
+        } else {
+            error("No se pudo restaurar la clave para la WS indicada.");
+        }
+        refrescarAhora();
+    }
+
+    private void mostrarAuditoria() {
+        List<Map<String, Object>> eventos = central.listarAuditoria(100);
+        DefaultTableModel modelo = new DefaultTableModel(
+                new Object[]{"Fecha/Hora", "Quién", "Desde (IP)", "Acción", "Descripción"}, 0) {
+            @Override public boolean isCellEditable(int fila, int columna) { return false; }
+        };
+        for (Map<String, Object> ev : eventos) {
+            modelo.addRow(new Object[]{
+                    ev.get("fechaHora"), ev.get("actor"), ev.get("ipOrigen"),
+                    ev.get("accion"), ev.get("descripcion")
+            });
+        }
+        JTable tabla = new JTable(modelo);
+        tabla.setRowHeight(22);
+        JScrollPane desplazamiento = new JScrollPane(tabla);
+        desplazamiento.setPreferredSize(new Dimension(880, 380));
+
+        JDialog dialogo = new JDialog(this, "Registro estructurado de Auditoría", true);
+        dialogo.setLayout(new BorderLayout());
+        dialogo.add(desplazamiento, BorderLayout.CENTER);
+        JButton cerrar = new JButton("Cerrar");
+        cerrar.addActionListener(e -> dialogo.dispose());
+        JPanel pie = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+        pie.add(cerrar);
+        dialogo.add(pie, BorderLayout.SOUTH);
+        dialogo.pack();
+        dialogo.setLocationRelativeTo(this);
+        dialogo.setVisible(true);
+    }
+
     private void iniciarRiego() {
         int idWs = leerEntero(campoWsRiego, "ID de WS", false);
         if (idWs < 0) return;
@@ -398,7 +443,7 @@ final class CentralFrame extends JFrame {
         boolean encolado = central.adminRiego(idWs, duracion);
         if (encolado) estado("Riego encolado para " + (idWs == 0 ? "todas las estaciones conectadas" : "WS " + idWs)
                 + " (" + duracion + " s).");
-        else error("No se pudo iniciar el riego: la estación no está conectada y disponible.");
+        else error("No se pudo iniciar el riego: la estación no está conectada y disponible (o tiene alerta/clave revocada).");
         refrescarAhora();
     }
 
@@ -416,9 +461,7 @@ final class CentralFrame extends JFrame {
         try {
             int valor = Integer.parseInt(campo.getText().trim());
             if (positivo ? valor > 0 : valor >= 0) return valor;
-        } catch (NumberFormatException ignorada) {
-            // Se informa abajo con un mensaje uniforme.
-        }
+        } catch (NumberFormatException ignorada) { }
         error(nombre + ": introduce un entero " + (positivo ? "positivo." : "mayor o igual que cero."));
         return -1;
     }
@@ -431,8 +474,6 @@ final class CentralFrame extends JFrame {
         etiquetaEstado.setText(mensaje);
         JOptionPane.showMessageDialog(this, mensaje, "WM_Central", JOptionPane.WARNING_MESSAGE);
     }
-
-    // ------------------------------------------------------------------ Tarjeta
 
     private static final class TarjetaEstacion extends JPanel {
         private final JLabel etiquetaId = new JLabel();
@@ -503,9 +544,9 @@ final class CentralFrame extends JFrame {
                     detalle3.setText("Operario: " + (estacion.idOperario > 0 ? estacion.idOperario : "-"));
                     break;
                 case "ACTIVADA":
-                    detalle1.setText("Disponible para riego");
-                    detalle2.setText(" ");
-                    detalle3.setText(" ");
+                    detalle1.setText("Disponible · Canal cifrado AES-256");
+                    detalle2.setText(estacion.registrada ? "Registry: dada de alta" : "Registry: no registrada");
+                    detalle3.setText(estacion.alertaClima != null ? "Clima: " + estacion.alertaClima : "Clima: favorable");
                     break;
                 case "FUGA":
                     detalle1.setText("Fuga/avería detectada");
@@ -513,14 +554,22 @@ final class CentralFrame extends JFrame {
                     detalle3.setText(" ");
                     break;
                 case "FUERA_SERVICIO":
-                    detalle1.setText("Estación bloqueada");
-                    detalle2.setText("No acepta nuevos riegos");
+                    if (estacion.claveRevocada) {
+                        detalle1.setText("Clave simétrica revocada");
+                        detalle2.setText("Requiere reautenticación de WS");
+                    } else if (estacion.alertaClima != null) {
+                        detalle1.setText("Suspendida por alerta climática");
+                        detalle2.setText(estacion.alertaClima);
+                    } else {
+                        detalle1.setText("Estación bloqueada");
+                        detalle2.setText("No acepta nuevos riegos");
+                    }
                     detalle3.setText(" ");
                     break;
                 default:
                     detalle1.setText("Sin conexión con el monitor");
-                    detalle2.setText(" ");
-                    detalle3.setText(" ");
+                    detalle2.setText(estacion.registrada ? "Registry: dada de alta" : "Registry: sin alta");
+                    detalle3.setText(estacion.alertaClima != null ? "Clima: " + estacion.alertaClima : " ");
                     break;
             }
             if (estacion.controlPendiente != null) {

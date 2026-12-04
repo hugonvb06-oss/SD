@@ -1,3 +1,4 @@
+import javax.swing.SwingUtilities;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
@@ -14,23 +15,13 @@ import java.nio.file.Paths;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.Scanner;
-import javax.swing.SwingUtilities;
 
 /**
- * WM_WS_E - Motor (engine) de una estación WS.
+ * WM_WS_E - Motor (engine) de una estación WS (Release 2).
  *
- * Se conecta al monitor WM_WS_M, que le entrega su identidad. A partir de ahí:
- *  - Responde cada segundo a la comprobación de salud (POLL) con su estado y telemetría.
- *  - Ejecuta las órdenes que le llegan del monitor (que las recibe de WM_Central o del
- *    menú local): iniciar/parar riego, bloquear y activar.
- *  - Acumula el agua suministrada y la persiste en disco para no perderla nunca.
- *  - Permite simular una avería (KO) o un motor que no responde con una tecla, para
- *    demostrar la resiliencia del sistema.
- *
- * Parámetros (argumentos o variables de entorno):
- *   ip-monitor    WM_MONITOR_HOST
- *   puerto-monitor WM_MONITOR_PORT
- *   [dir-estado]  WM_WS_STATE_DIR (por defecto "data")
+ * Recibe del monitor WM_WS_M su identidad y la clave de cifrado simétrico AES-256
+ * asignada por WM_Central. Cuando la clave simétrica está activa, cifra y descifra
+ * todas las tramas POLL/STATUS/CMD/KEY con AES-256-GCM.
  */
 public final class WM_WS_E {
 
@@ -54,6 +45,7 @@ public final class WM_WS_E {
     private volatile boolean averia;
     private volatile boolean sinRespuesta;
     private volatile Socket socketActual;
+    private volatile String claveSimetrica = "";
 
     private boolean bloqueada;
     private Riego activo;
@@ -113,7 +105,7 @@ public final class WM_WS_E {
 
     private void iniciar(boolean conConsola) {
         System.out.println("=================================================");
-        System.out.println(" WM_WS_E - MOTOR DE ESTACIÓN");
+        System.out.println(" WM_WS_E - MOTOR DE ESTACIÓN (RELEASE 2)");
         System.out.println("=================================================");
         System.out.println("Monitor .........: " + ipMonitor + ":" + puertoMonitor);
         System.out.println("Estado en disco .: " + directorioEstado);
@@ -138,7 +130,6 @@ public final class WM_WS_E {
         detener();
     }
 
-    /** Abre la conexión con el monitor y procesa sus tramas hasta que se pierda. */
     private void conectarYAtender() throws IOException {
         Socket s = new Socket();
         try {
@@ -163,6 +154,7 @@ public final class WM_WS_E {
             }
             idWs = idRecibido;
             ubicacion = URLDecoder.decode(datos[2], StandardCharsets.UTF_8.name());
+            claveSimetrica = datos.length >= 5 ? datos[4].trim() : "";
             WireProtocol.enviarControl(out, WireProtocol.ACK);
 
             if (!estadoCargado) cargarEstado();
@@ -172,7 +164,8 @@ public final class WM_WS_E {
             }
             socketActual = s;
             System.out.println("[MONITOR] Conectado. WS " + idWs + " (" + ubicacion + "), caudal "
-                    + fmt(caudalNominal) + " L/min. Agua acumulada: " + fmt(totalLitros) + " L.");
+                    + fmt(caudalNominal) + " L/min. Agua acumulada: " + fmt(totalLitros) + " L"
+                    + (!claveSimetrica.isEmpty() ? " [Cifrado AES-256-GCM activo]." : "."));
             imprimirEstado();
 
             leerTramas(in, out);
@@ -184,17 +177,26 @@ public final class WM_WS_E {
 
     private void leerTramas(InputStream in, OutputStream out) throws IOException {
         while (ejecutando) {
-            String trama;
+            String tramaBruta;
             try {
-                trama = WireProtocol.leerTrama(in);
+                tramaBruta = WireProtocol.leerTrama(in);
             } catch (SocketTimeoutException timeout) {
-                // Sin tráfico en este intervalo; el reloj comprueba la salud del enlace.
                 continue;
             }
 
-            if (trama.startsWith("POLL#")) {
+            String claveActual = claveSimetrica;
+            String trama = WireProtocol.esTramaCifrada(tramaBruta) && !claveActual.isEmpty()
+                    ? WireProtocol.descifrar(tramaBruta, claveActual)
+                    : tramaBruta;
+
+            if (trama.startsWith("KEY#")) {
+                String nuevaClave = trama.substring(4).trim();
+                claveSimetrica = nuevaClave;
+                WireProtocol.enviarControl(out, WireProtocol.ACK);
+                System.out.println("[SEGURIDAD] Clave simétrica AES-256 actualizada en el motor ("
+                        + (nuevaClave.isEmpty() ? "sin clave" : "activa") + ").");
+            } else if (trama.startsWith("POLL#")) {
                 String[] p = trama.split("#", -1);
-                boolean centralConectada = p.length > 1 && "1".equals(p[1]);
                 String ackCentral = p.length > 2 ? p[2].trim() : "";
                 synchronized (lock) {
                     ultimoPoll = System.currentTimeMillis();
@@ -205,11 +207,12 @@ public final class WM_WS_E {
                         guardar();
                     }
                 }
-                if (sinRespuesta) continue; // motor "colgado": no envía estado
-                if (averia) {
-                    WireProtocol.enviarTrama(out, "KO");
+                if (sinRespuesta) continue;
+                String respuesta = averia ? "KO" : construirEstado();
+                if (!claveActual.isEmpty()) {
+                    WireProtocol.enviarTramaCifrada(out, respuesta, claveActual);
                 } else {
-                    WireProtocol.enviarTrama(out, construirEstado());
+                    WireProtocol.enviarTrama(out, respuesta);
                 }
             } else if (trama.startsWith("CMD#")) {
                 WireProtocol.enviarControl(out, WireProtocol.ACK);
@@ -220,7 +223,6 @@ public final class WM_WS_E {
         }
     }
 
-    /** Texto de estado según el protocolo acordado con el monitor. */
     private String construirEstado() {
         synchronized (lock) {
             String estado;
@@ -314,7 +316,6 @@ public final class WM_WS_E {
         guardar();
     }
 
-    /** Finaliza el riego en curso y deja su resultado pendiente de confirmar por CENTRAL. */
     private void finalizar(String motivo) {
         if (activo == null) return;
         Riego r = activo;
@@ -326,8 +327,6 @@ public final class WM_WS_E {
                 + " s | Total acumulado: " + fmt(totalLitros) + " L");
         guardar();
     }
-
-    // ---------------------------------------------------------------- Reloj
 
     private void iniciarReloj() {
         Thread reloj = new Thread(() -> {
@@ -380,8 +379,6 @@ public final class WM_WS_E {
         System.err.println("[ESTADO] " + motivo + (teniaRiego ? " El riego en curso finaliza." : ""));
         imprimirEstado();
     }
-
-    // ---------------------------------------------------------------- Consola
 
     private void iniciarConsola() {
         Thread consola = new Thread(() -> {
@@ -439,7 +436,6 @@ public final class WM_WS_E {
         imprimirEstado();
     }
 
-    /** Fotografía del motor para la interfaz gráfica. */
     public VistaMotor vistaMotor() {
         synchronized (lock) {
             String estado;
@@ -457,7 +453,8 @@ public final class WM_WS_E {
 
             return new VistaMotor(idWs, ubicacion, caudalNominal, monitorConectado, averia,
                     sinRespuesta, bloqueada, estado, totalLitros, servicio, segundos,
-                    operario, idSolicitud, pendiente == null ? null : pendiente.idSolicitud);
+                    operario, idSolicitud, pendiente == null ? null : pendiente.idSolicitud,
+                    claveSimetrica != null && !claveSimetrica.isEmpty());
         }
     }
 
@@ -478,14 +475,11 @@ public final class WM_WS_E {
         }
     }
 
-    // ---------------------------------------------------------------- Persistencia
-
     private Path rutaEstado() {
         if (idWs <= 0) return null;
-        return Paths.get(directorioEstado, "ws_" + idWs + ".estado");
+        return Paths.get(directorioEstado, "ws_" + idWs + ".state");
     }
 
-    /** Carga el volumen acumulado y el último riego no confirmado tras un reinicio. */
     private void cargarEstado() {
         estadoCargado = true;
         Path ruta = rutaEstado();
@@ -496,8 +490,6 @@ public final class WM_WS_E {
             totalLitros = decimal(p.getProperty("total", "0"), 0);
             String activoRequest = p.getProperty("activeRequest", "").trim();
             if (!activoRequest.isEmpty()) {
-                // El motor cayó durante un riego: se conserva lo ya regado y se reporta
-                // como resultado final al recuperar la conexión.
                 long segundos = (long) decimal(p.getProperty("activeElapsed", "0"), 0);
                 double servicio = decimal(p.getProperty("activeService", "0"), 0);
                 try {
@@ -530,7 +522,6 @@ public final class WM_WS_E {
         }
     }
 
-    /** Guarda el estado en disco. Se invoca con el monitor de {@link #lock} tomado. */
     private void guardar() {
         Path ruta = rutaEstado();
         if (ruta == null) return;
@@ -572,8 +563,6 @@ public final class WM_WS_E {
         if (s != null) try { s.close(); } catch (IOException ignored) { }
     }
 
-    // ---------------------------------------------------------------- Utilidades
-
     private static String env(String nombre, String porDefecto) {
         String v = System.getenv(nombre);
         return v == null || v.trim().isEmpty() ? porDefecto : v;
@@ -606,7 +595,6 @@ public final class WM_WS_E {
         try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
     }
 
-    /** Datos del motor para la interfaz gráfica. */
     public static final class VistaMotor {
         public final int idWs;
         public final String ubicacion;
@@ -622,11 +610,13 @@ public final class WM_WS_E {
         public final int idOperario;
         public final String idSolicitud;
         public final String idSolicitudPendiente;
+        public final boolean cifradoActivo;
 
         VistaMotor(int idWs, String ubicacion, double caudalNominal, boolean monitorConectado,
                    boolean averia, boolean sinRespuesta, boolean bloqueada, String estado,
                    double litrosTotales, double litrosServicio, long segundos,
-                   int idOperario, String idSolicitud, String idSolicitudPendiente) {
+                   int idOperario, String idSolicitud, String idSolicitudPendiente,
+                   boolean cifradoActivo) {
             this.idWs = idWs;
             this.ubicacion = ubicacion;
             this.caudalNominal = caudalNominal;
@@ -641,6 +631,7 @@ public final class WM_WS_E {
             this.idOperario = idOperario;
             this.idSolicitud = idSolicitud;
             this.idSolicitudPendiente = idSolicitudPendiente;
+            this.cifradoActivo = cifradoActivo;
         }
     }
 
