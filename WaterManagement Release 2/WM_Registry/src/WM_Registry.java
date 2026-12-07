@@ -26,6 +26,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -220,13 +221,16 @@ public final class WM_Registry {
                         send(exchange, 400, error("Falta el campo credential"));
                         return;
                     }
-                    boolean valid = store.autenticar(wsId, credential);
+                    String motivo = store.autenticar(wsId, credential);
+                    boolean valid = motivo == null;
                     store.auditar("WS " + wsId, remoteIp,
                             valid ? "AUTENTICACION_REGISTRY_OK" : "AUTENTICACION_REGISTRY_FALLIDA",
-                            valid ? "Credencial verificada en WM_Registry." : "Credencial inválida o WS no dada de alta.");
+                            valid ? "Credencial verificada en WM_Registry."
+                                    : "Autenticación denegada en WM_Registry: " + motivo);
                     Map<String, Object> response = new LinkedHashMap<>();
                     response.put("authenticated", valid);
                     response.put("wsId", wsId);
+                    if (motivo != null) response.put("reason", motivo);
                     send(exchange, valid ? 200 : 401, response);
                     return;
                 }
@@ -240,17 +244,20 @@ public final class WM_Registry {
                     }
                     String credential = generarCredencial();
                     String credentialHash = hash(credential);
-                    store.registrar(wsId, location.trim(), credentialHash);
+                    String expira = store.registrar(wsId, location.trim(), credentialHash);
                     store.auditar("WS " + wsId, remoteIp, "ALTA_WS_REGISTRY",
-                            "Estación registrada en WM_Registry con ubicación '" + location.trim() + "' y credencial emitida.");
-                    System.out.println("[WM_Registry] Alta WS " + wsId + " (" + location.trim() + ") desde " + remoteIp);
+                            "Estación registrada en WM_Registry con ubicación '" + location.trim()
+                                    + "' y credencial emitida (caduca en " + expira + ").");
+                    System.out.println("[WM_Registry] Alta WS " + wsId + " (" + location.trim()
+                            + ") desde " + remoteIp);
                     Map<String, Object> response = new LinkedHashMap<>();
                     response.put("registered", true);
                     response.put("wsId", wsId);
                     response.put("location", location.trim());
                     response.put("credential", credential);
                     response.put("credentialHash", credentialHash);
-                    response.put("message", "Guarde esta credencial: solo se devuelve durante el alta");
+                    response.put("expiresAt", expira);
+                    response.put("message", "Guarde esta credencial: solo se devuelve durante el alta y caduca en " + expira);
                     send(exchange, 201, response);
                     return;
                 }
@@ -355,6 +362,7 @@ public final class WM_Registry {
                         + "estado TEXT NOT NULL DEFAULT 'DESCONECTADA', "
                         + "cant_agua REAL NOT NULL DEFAULT 0, "
                         + "credencial_hash TEXT, "
+                        + "credencial_expira TEXT, "
                         + "registrada INTEGER NOT NULL DEFAULT 0, "
                         + "clave_simetrica TEXT, "
                         + "clave_revocada INTEGER NOT NULL DEFAULT 0, "
@@ -369,6 +377,7 @@ public final class WM_Registry {
                         + "descripcion TEXT NOT NULL)");
             }
             ensureColumn("credencial_hash", "TEXT");
+            ensureColumn("credencial_expira", "TEXT");
             ensureColumn("registrada", "INTEGER NOT NULL DEFAULT 0");
             ensureColumn("clave_simetrica", "TEXT");
             ensureColumn("clave_revocada", "INTEGER NOT NULL DEFAULT 0");
@@ -386,33 +395,60 @@ public final class WM_Registry {
             }
         }
 
-        synchronized void registrar(int id, String location, String credentialHash) throws SQLException {
+        synchronized String registrar(int id, String location, String credentialHash) throws SQLException {
             String now = Instant.now().toString();
-            String sql = "INSERT INTO WS(id_ws,ubicacion,ultima_conexion,estado,cant_agua,credencial_hash,registrada,clave_simetrica,clave_revocada) "
-                    + "VALUES(?,?,?,'DESCONECTADA',0,?,1,NULL,0) "
+            String expira = credencialExpira().toString();
+            String sql = "INSERT INTO WS(id_ws,ubicacion,ultima_conexion,estado,cant_agua,credencial_hash,credencial_expira,registrada,clave_simetrica,clave_revocada) "
+                    + "VALUES(?,?,?,'DESCONECTADA',0,?,?,1,NULL,0) "
                     + "ON CONFLICT(id_ws) DO UPDATE SET ubicacion=excluded.ubicacion, "
                     + "ultima_conexion=excluded.ultima_conexion, credencial_hash=excluded.credencial_hash, "
+                    + "credencial_expira=excluded.credencial_expira, "
                     + "registrada=1, clave_simetrica=NULL, clave_revocada=0, estado='DESCONECTADA'";
             try (PreparedStatement ps = connection.prepareStatement(sql)) {
                 ps.setInt(1, id);
                 ps.setString(2, location);
                 ps.setString(3, now);
                 ps.setString(4, credentialHash);
+                ps.setString(5, expira);
                 ps.executeUpdate();
             }
+            return expira;
         }
 
-        synchronized boolean autenticar(int id, String credential) throws Exception {
+        /** Fecha de expiración de las credenciales emitidas (token caducable). */
+        private static Instant credencialExpira() {
+            long horas = 24;
+            try { horas = Long.parseLong(env("WM_REGISTRY_TOKEN_TTL_HOURS", "24").trim()); }
+            catch (NumberFormatException ignorada) { }
+            if (horas <= 0) horas = 24;
+            return Instant.now().plus(Duration.ofHours(horas));
+        }
+
+        /** Devuelve null si la credencial es válida, o un motivo de fallo en caso contrario. */
+        synchronized String autenticar(int id, String credential) throws Exception {
             String expected = null;
+            String expira = null;
             try (PreparedStatement ps = connection.prepareStatement(
-                    "SELECT credencial_hash FROM WS WHERE id_ws=? AND registrada=1")) {
+                    "SELECT credencial_hash, credencial_expira FROM WS WHERE id_ws=? AND registrada=1")) {
                 ps.setInt(1, id);
-                try (ResultSet rs = ps.executeQuery()) { if (rs.next()) expected = rs.getString(1); }
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        expected = rs.getString("credencial_hash");
+                        expira = rs.getString("credencial_expira");
+                    }
+                }
             }
-            if (expected == null) return false;
+            if (expected == null) return "WS_NO_REGISTRADA";
+            if (expira != null && !expira.trim().isEmpty()) {
+                try {
+                    if (Instant.parse(expira.trim()).isBefore(Instant.now())) return "TOKEN_CADUCADO";
+                } catch (Exception e) {
+                    return "TOKEN_CADUCADO";
+                }
+            }
             byte[] a = expected.getBytes(StandardCharsets.UTF_8);
             byte[] b = hash(credential).getBytes(StandardCharsets.UTF_8);
-            return MessageDigest.isEqual(a, b);
+            return MessageDigest.isEqual(a, b) ? null : "CREDENCIAL_INVALIDA";
         }
 
         synchronized Map<String, Object> consultar(int id) throws SQLException {

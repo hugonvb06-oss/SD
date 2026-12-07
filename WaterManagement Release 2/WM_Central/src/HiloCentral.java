@@ -208,6 +208,12 @@ public final class HiloCentral extends Thread {
             return "HELLO_OK#KO#WS_NO_REGISTRADA_EN_REGISTRY";
         }
 
+        if (central.credencialCaducadaRegistry(idWs)) {
+            central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "Denegada: la credencial de WM_Registry de la WS " + idWs + " ha caducado.");
+            return "HELLO_OK#KO#TOKEN_CADUCADO";
+        }
+
         String claveCredencial;
         try {
             claveCredencial = WireProtocol.claveDesdeHexSha256(credencialHash);

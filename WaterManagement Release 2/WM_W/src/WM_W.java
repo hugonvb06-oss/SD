@@ -46,13 +46,16 @@ public final class WM_W {
     private static final ObjectMapper JSON = new ObjectMapper()
             .enable(SerializationFeature.INDENT_OUTPUT);
 
+    /** Clave de OpenWeather mutable: se carga de entorno o fichero y puede cambiarse en el menú. */
+    private static volatile String apiKeyActual = "";
+
     private WM_W() { }
 
     public static void main(String[] args) {
-        String apiKey = env("WM_OPENWEATHER_API_KEY", env("OPENWEATHER_API_KEY", "")).trim();
-        if (apiKey.isEmpty()) {
-            System.err.println("Falta WM_OPENWEATHER_API_KEY. Configure su API key de OpenWeather antes de arrancar WM_W.");
-            return;
+        apiKeyActual = cargarApiKey();
+        if (apiKeyActual.isEmpty()) {
+            System.err.println("No se ha encontrado la API key de OpenWeather. Indíquela con WM_OPENWEATHER_API_KEY, "
+                    + "en el fichero " + ficheroApiKey() + " o desde la opción 6 del menú.");
         }
 
         long intervalMs;
@@ -71,7 +74,7 @@ public final class WM_W {
         String centralAlertPath = env("WM_API_CENTRAL_ALERT_PATH", "/api/alerta").trim();
 
         try {
-            OpenWeatherClient openWeather = new OpenWeatherClient(apiKey);
+            OpenWeatherClient openWeather = new OpenWeatherClient();
             CityRepository repository = new CityRepository(citiesFile);
             List<WeatherLocation> initialLocations = repository.load();
 
@@ -154,7 +157,22 @@ public final class WM_W {
                             System.out.println("Intervalo configurado: " + env("WM_WEATHER_INTERVAL_MS", "4000") + " ms");
                             System.out.println("API_Central: " + env("WM_API_CENTRAL_URL", "http://localhost:8080")
                                     + env("WM_API_CENTRAL_ALERT_PATH", "/api/alerta"));
+                            System.out.println("Fichero de API key: " + ficheroApiKey());
+                            System.out.println("API key: " + (apiKeyActual.isEmpty()
+                                    ? "NO configurada (opcion 6)" : acortarClave(apiKeyActual)));
                             System.out.println("Las consultas y notificaciones siguen ejecutandose en segundo plano.");
+                            break;
+                        case "6":
+                            System.out.print("Nueva API key de OpenWeather: ");
+                            if (!scanner.hasNextLine()) break;
+                            String nuevaClave = scanner.nextLine().trim();
+                            if (nuevaClave.isEmpty()) {
+                                System.out.println("La API key no puede estar vacia.");
+                            } else {
+                                apiKeyActual = nuevaClave;
+                                guardarApiKeyEnArchivo(nuevaClave);
+                                System.out.println("API key actualizada en tiempo de ejecucion (sin reiniciar WM_W).");
+                            }
                             break;
                         case "0":
                             running = false;
@@ -179,6 +197,7 @@ public final class WM_W {
         System.out.println("3. Modificar una ciudad");
         System.out.println("4. Eliminar una ciudad");
         System.out.println("5. Mostrar configuracion");
+        System.out.println("6. Establecer API key de OpenWeather");
         System.out.println("0. Salir");
         System.out.println("-------------------------------------------");
     }
@@ -298,6 +317,47 @@ public final class WM_W {
         return value == null || value.trim().isEmpty() ? defaultValue : value;
     }
 
+    /** Ruta del fichero donde se guarda la API key de OpenWeather. */
+    private static Path ficheroApiKey() {
+        return Paths.get(env("WM_OPENWEATHER_KEY_FILE", "config/openweather.key")).toAbsolutePath().normalize();
+    }
+
+    /** Carga la API key: primero de la variable de entorno y, si no, del fichero. */
+    private static String cargarApiKey() {
+        String desdeEntorno = env("WM_OPENWEATHER_API_KEY", env("OPENWEATHER_API_KEY", "")).trim();
+        if (!desdeEntorno.isEmpty()) return desdeEntorno;
+        Path fichero = ficheroApiKey();
+        try {
+            if (Files.isRegularFile(fichero)) {
+                String valor = new String(Files.readAllBytes(fichero), StandardCharsets.UTF_8).trim();
+                if (!valor.isEmpty()) {
+                    System.out.println("API key de OpenWeather cargada desde " + fichero);
+                    return valor;
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("No se pudo leer la API key desde " + fichero + ": " + e.getMessage());
+        }
+        return "";
+    }
+
+    /** Persiste la API key en el fichero para que se cargue en siguientes arranques. */
+    private static void guardarApiKeyEnArchivo(String clave) {
+        try {
+            Path fichero = ficheroApiKey();
+            if (fichero.getParent() != null) Files.createDirectories(fichero.getParent());
+            Files.write(fichero, clave.trim().getBytes(StandardCharsets.UTF_8));
+            System.out.println("API key guardada en " + fichero);
+        } catch (Exception e) {
+            System.err.println("No se pudo guardar la API key en " + ficheroApiKey() + ": " + e.getMessage());
+        }
+    }
+
+    private static String acortarClave(String clave) {
+        if (clave == null || clave.length() <= 8) return clave == null ? "-" : clave;
+        return clave.substring(0, 4) + "..." + clave.substring(clave.length() - 4);
+    }
+
     /** Persistencia JSON de la lista de ciudades y sus coordenadas resueltas. */
     private static final class CityRepository {
         private final Path file;
@@ -335,11 +395,9 @@ public final class WM_W {
     private static final class OpenWeatherClient {
         private static final String GEO_URL = "https://api.openweathermap.org/geo/1.0/direct";
         private static final String WEATHER_URL = "https://api.openweathermap.org/data/2.5/weather";
-        private final String apiKey;
         private final HttpClient client;
 
-        private OpenWeatherClient(String apiKey) {
-            this.apiKey = apiKey;
+        private OpenWeatherClient() {
             this.client = HttpClient.newBuilder()
                     .connectTimeout(Duration.ofSeconds(6))
                     .followRedirects(HttpClient.Redirect.NORMAL)
@@ -347,7 +405,7 @@ public final class WM_W {
         }
 
         private WeatherLocation resolveCity(String query) throws IOException, InterruptedException {
-            String url = GEO_URL + "?q=" + encode(query) + "&limit=1&appid=" + encode(apiKey);
+            String url = GEO_URL + "?q=" + encode(query) + "&limit=1&appid=" + encode(apiKeyActual);
             JsonNode results = getJson(url, "Geocoding OpenWeather");
             if (!results.isArray() || results.size() == 0) {
                 throw new IOException("OpenWeather no encuentra la ciudad '" + query
@@ -365,7 +423,7 @@ public final class WM_W {
         private WeatherReading currentWeather(WeatherLocation location) throws IOException, InterruptedException {
             String url = WEATHER_URL + "?lat=" + location.getLatitude()
                     + "&lon=" + location.getLongitude()
-                    + "&appid=" + encode(apiKey)
+                    + "&appid=" + encode(apiKeyActual)
                     + "&units=metric&lang=es";
             JsonNode root = getJson(url, "Current Weather Data");
             JsonNode main = root.path("main");
@@ -512,6 +570,10 @@ public final class WM_W {
         private void pollAll() {
             List<WeatherLocation> snapshot = getLocations();
             if (snapshot.isEmpty()) return;
+            if (apiKeyActual.isEmpty()) {
+                System.err.println("[WM_W] Imposible acceder al clima. Conexión con OpenWeather no disponible: falta la API key.");
+                return;
+            }
             long started = System.currentTimeMillis();
             for (WeatherLocation location : snapshot) {
                 try {
@@ -524,8 +586,9 @@ public final class WM_W {
                     Thread.currentThread().interrupt();
                     return;
                 } catch (Exception e) {
-                    System.err.println("[WM_W] Error consultando " + location.displayName()
-                            + ": " + e.getMessage() + ". Se conserva el ultimo estado conocido.");
+                    System.err.println("[WM_W] Imposible acceder al clima para " + location.displayName()
+                            + ". Conexión con OpenWeather no disponible: " + e.getMessage()
+                            + ". Se conserva el ultimo estado conocido.");
                 }
             }
             long elapsed = System.currentTimeMillis() - started;

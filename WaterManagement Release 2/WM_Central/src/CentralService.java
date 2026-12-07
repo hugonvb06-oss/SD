@@ -135,6 +135,10 @@ public final class CentralService implements AutoCloseable {
         return db.obtenerCredencialHash(idWs);
     }
 
+    public boolean credencialCaducadaRegistry(int idWs) {
+        return db.credencialCaducada(idWs);
+    }
+
     public boolean estaClaveRevocada(int idWs) {
         if (Boolean.TRUE.equals(clavesRevocadas.get(idWs))) return true;
         return db.obtenerClaveSimetrica(idWs) == null;
