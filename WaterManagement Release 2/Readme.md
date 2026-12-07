@@ -228,3 +228,9 @@ cd Front
 npm install
 npm start        # http://localhost:3000
 ```
+
+### Meteorología en el PC de laboratorio 1
+
+Desde la carpeta `WM_W`, copia `.env.example` a `.env` en cada equipo nuevo.
+Rellena `WM_OPENWEATHER_API_KEY` con tu clave y ajusta `WM_API_CENTRAL_URL` a la dirección de la API desplegada.
+Arranca con `docker compose run --build --rm weather`. El menú permite cambiar de ciudad y los cambios se guardan en `config/cities.json`.

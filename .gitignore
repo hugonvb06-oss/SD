@@ -10,3 +10,5 @@ contexto.txt
 *.db-wal
 *.state
 !.gitignore
+
+.env

@@ -1,0 +1,8 @@
+services:
+  weather:
+    build: .
+    env_file: .env
+    stdin_open: true
+    tty: true
+    volumes:
+      - ./config:/app/config
