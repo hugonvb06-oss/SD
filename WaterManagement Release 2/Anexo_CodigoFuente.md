@@ -1,13 +1,514 @@
-# Anexo — Código fuente
+# Anexo de código fuente de Release 2
 
-Código fuente completo de todos los componentes, en el mismo orden en que
+## WM_API_Central/src/ApiCentral.java
 
-se describen en la memoria. Codificación UTF-8.
+```java
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.serialization.StringSerializer;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.concurrent.Executors;
+
+/**
+ * API_Central (Release 2).
+ *
+ * Expone una API REST sobre la base de datos SQLite compartida con WM_Central para que
+ * el Front (y otros módulos) consulten el estado del sistema, y para que WM_W notifique
+ * alertas climáticas o su cancelación.
+ *
+ * Endpoints:
+ *   GET  /api/estaciones   -> WS registradas (id, ubicación, estado, litros, última conexión)
+ *   GET  /api/operarios    -> operarios (FO) registrados
+ *   GET  /api/riegos       -> riegos en curso
+ *   GET  /api/clima        -> alertas climáticas vigentes (tabla AlertaClima)
+ *   GET  /api/resumen      -> agregado de todo lo anterior (para el dashboard)
+ *   PUT  /api/alerta       -> WM_W notifica una alerta (o su cancelación) para una ciudad
+ *
+ * La alerta se guarda en SQLite (visible para el Front) y, de forma opcional, se publica
+ * en el topic Kafka "wm.central.alertas" para que WM_Central ordene la parada de la WS.
+ *
+ * Parámetros (argumentos o variables de entorno):
+ *   puerto  WM_API_PORT    (por defecto 8080)
+ *   BD      WM_DB_PATH     (por defecto database/watermanagement.db)
+ */
+public final class ApiCentral {
+
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final TypeReference<Map<String, Object>> TIPO_MAPA =
+            new TypeReference<Map<String, Object>>() { };
+
+    private final Connection conexion;
+    private final HttpServer servidor;
+    private final KafkaProducer<String, String> productorAlertas;
+
+    public static void main(String[] args) throws Exception {
+        int puerto = args.length >= 1 ? Integer.parseInt(args[0].trim())
+                : envInt("WM_API_PORT", 8080);
+        String rutaBd = args.length >= 2 ? args[1].trim()
+                : env("WM_DB_PATH", buscarRutaBaseDatos());
+
+        ApiCentral api = new ApiCentral(rutaBd, puerto);
+        api.iniciar();
+        System.out.println("API_Central escuchando en http://0.0.0.0:" + puerto);
+        System.out.println("Base de datos compartida : " + rutaBd);
+        System.out.println("Endpoints: GET /api/estaciones, /api/operarios, /api/riegos, /api/clima, /api/resumen | PUT /api/alerta");
+    }
+
+    public ApiCentral(String rutaBd, int puerto) throws Exception {
+        conexion = DriverManager.getConnection("jdbc:sqlite:" + rutaBd);
+        try (Statement s = conexion.createStatement()) {
+            s.execute("PRAGMA busy_timeout=5000");
+            s.execute("PRAGMA journal_mode=WAL");
+            s.execute("CREATE TABLE IF NOT EXISTS AlertaClima ("
+                    + "ciudad TEXT PRIMARY KEY,"
+                    + "alerta INTEGER NOT NULL DEFAULT 0,"
+                    + "motivo TEXT,"
+                    + "temperatura REAL,"
+                    + "lluvia INTEGER NOT NULL DEFAULT 0,"
+                    + "actualizado TEXT)");
+            s.execute("CREATE TABLE IF NOT EXISTS Auditoria ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "fecha_hora TEXT NOT NULL, "
+                    + "actor TEXT NOT NULL, "
+                    + "ip_origen TEXT NOT NULL, "
+                    + "accion TEXT NOT NULL, "
+                    + "descripcion TEXT NOT NULL)");
+        }
+        asegurarColumna("WS", "credencial_hash", "TEXT");
+        asegurarColumna("WS", "registrada", "INTEGER NOT NULL DEFAULT 0");
+        asegurarColumna("WS", "clave_simetrica", "TEXT");
+        asegurarColumna("WS", "clave_revocada", "INTEGER NOT NULL DEFAULT 0");
+        asegurarColumna("WS", "alerta_clima", "INTEGER NOT NULL DEFAULT 0");
+        asegurarColumna("WS", "motivo_clima", "TEXT");
+
+        servidor = HttpServer.create(new InetSocketAddress(puerto), 0);
+        servidor.createContext("/api/estaciones", this::estaciones);
+        servidor.createContext("/api/operarios", this::operarios);
+        servidor.createContext("/api/riegos", this::riegos);
+        servidor.createContext("/api/estado-meteo", this::estadoMeteo);
+        servidor.createContext("/api/clima", this::clima);
+        servidor.createContext("/api/resumen", this::resumen);
+        servidor.createContext("/api/alerta", this::alerta);
+        servidor.createContext("/api/auditoria", this::auditoria);
+        servidor.setExecutor(Executors.newFixedThreadPool(8));
+
+        // Productor Kafka para alertas: opcional y no bloqueante para el arranque.
+        this.productorAlertas = alertasKafkaHabilitadas() ? crearProductorAlertas() : null;
+    }
+
+    private void asegurarColumna(String tabla, String columna, String definicion) throws Exception {
+        boolean encontrada = false;
+        try (Statement s = conexion.createStatement(); ResultSet rs = s.executeQuery("PRAGMA table_info(" + tabla + ")")) {
+            while (rs.next()) if (columna.equalsIgnoreCase(rs.getString("name"))) encontrada = true;
+        }
+        if (!encontrada) {
+            try (Statement s = conexion.createStatement()) {
+                s.execute("ALTER TABLE " + tabla + " ADD COLUMN " + columna + " " + definicion);
+            } catch (Exception e) {
+                System.err.println("API_Central: no se pudo añadir la columna " + columna + ": " + e.getMessage());
+            }
+        }
+    }
+
+    public void iniciar() {
+        servidor.start();
+    }
+
+    // ------------------------------------------------------------------ Endpoints
+
+    private void estaciones(HttpExchange ex) throws IOException {
+        manejar(ex, "GET", () -> responder(ex, 200, leerEstaciones()));
+    }
+
+    private void operarios(HttpExchange ex) throws IOException {
+        manejar(ex, "GET", () -> responder(ex, 200, leerOperarios()));
+    }
+
+    private void riegos(HttpExchange ex) throws IOException {
+        manejar(ex, "GET", () -> responder(ex, 200, leerRiegos()));
+    }
+
+    private void clima(HttpExchange ex) throws IOException {
+        manejar(ex, "GET", () -> responder(ex, 200, leerClima()));
+    }
+
+    private void auditoria(HttpExchange ex) throws IOException {
+        manejar(ex, "GET", () -> {
+            int limite = 100;
+            String consulta = ex.getRequestURI().getQuery();
+            if (consulta != null) {
+                for (String par : consulta.split("&")) {
+                    if (par.startsWith("limite=")) {
+                        try { limite = Integer.parseInt(par.substring("limite=".length()).trim()); }
+                        catch (NumberFormatException ignorada) { }
+                    }
+                }
+            }
+            responder(ex, 200, leerAuditoria(limite));
+        });
+    }
+
+    private void resumen(HttpExchange ex) throws IOException {
+        manejar(ex, "GET", () -> {
+            Map<String, Object> resumen = new LinkedHashMap<>();
+            resumen.put("estaciones", leerEstaciones());
+            resumen.put("operarios", leerOperarios());
+            resumen.put("riegos", leerRiegos());
+            resumen.put("clima", leerClima());
+            resumen.put("auditoria", leerAuditoria(20));
+            responder(ex, 200, resumen);
+        });
+    }
+
+    private void estadoMeteo(HttpExchange ex) throws IOException {
+        manejar(ex, "PUT", () -> {
+            Map<String, Object> datos = JSON.readValue(ex.getRequestBody(), TIPO_MAPA);
+            String ciudad = texto(datos.get("ciudad"));
+            if (ciudad == null || ciudad.isBlank() || !(datos.get("disponible") instanceof Boolean)) {
+                responder(ex, 400, Map.of("error", "Se requieren ciudad y disponible."));
+                return;
+            }
+            boolean disponible = Boolean.TRUE.equals(datos.get("disponible"));
+            synchronized (this) {
+                try (PreparedStatement ps = conexion.prepareStatement(
+                        "INSERT INTO Auditoria(fecha_hora,actor,ip_origen,accion,descripcion) VALUES(?,?,?,?,?)")) {
+                    ps.setString(1, Instant.now().toString());
+                    ps.setString(2, "WM_W");
+                    ps.setString(3, ex.getRemoteAddress().getAddress().getHostAddress());
+                    ps.setString(4, disponible ? "OPENWEATHER_RESTABLECIDO" : "OPENWEATHER_NO_DISPONIBLE");
+                    ps.setString(5, (disponible ? "Clima disponible en " : "Imposible acceder al clima de ") + ciudad);
+                    ps.executeUpdate();
+                } catch (java.sql.SQLException e) {
+                    throw new IOException("Error guardando el estado meteorológico", e);
+                }
+            }
+            responder(ex, 200, Map.of("ok", true));
+        });
+    }
+
+    private void alerta(HttpExchange ex) throws IOException {
+        manejar(ex, "PUT", () -> {
+            String cuerpo = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            Map<String, Object> datos = JSON.readValue(cuerpo, TIPO_MAPA);
+            String ciudad = texto(datos.get("ciudad"));
+            if (ciudad == null || ciudad.trim().isEmpty()) {
+                responder(ex, 400, Map.of("error", "Falta el campo 'ciudad'."));
+                return;
+            }
+            boolean alerta = Boolean.TRUE.equals(datos.get("alerta"));
+            String motivo = texto(datos.get("motivo"));
+            double temperatura = numero(datos.get("temperatura"), Double.NaN);
+            boolean lluvia = Boolean.TRUE.equals(datos.get("lluvia"));
+
+            guardarAlerta(ciudad.trim(), alerta, motivo, temperatura, lluvia);
+            publicarAlertaKafka(ciudad.trim(), alerta, motivo, temperatura, lluvia);
+
+            Map<String, Object> ack = new LinkedHashMap<>();
+            ack.put("ok", true);
+            ack.put("ciudad", ciudad.trim());
+            ack.put("alerta", alerta);
+            ack.put("mensaje", alerta ? "Alerta registrada; WM_Central parará la WS."
+                    : "Alerta cancelada; WM_Central restaurará la WS.");
+            responder(ex, 200, ack);
+        });
+    }
+
+    // ------------------------------------------------------------------ SQLite
+
+    private synchronized List<Map<String, Object>> leerEstaciones() {
+        List<Map<String, Object>> items = new ArrayList<>();
+        String sql = "SELECT id_ws, ubicacion, estado, cant_agua, ultima_conexion, "
+                + "(clave_simetrica IS NOT NULL AND length(clave_simetrica)>0) AS clave_activa, registrada, clave_revocada, alerta_clima, motivo_clima "
+                + "FROM WS ORDER BY id_ws";
+        try (Statement s = conexion.createStatement(); ResultSet rs = s.executeQuery(sql)) {
+            while (rs.next()) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("idWs", rs.getInt("id_ws"));
+                m.put("ubicacion", rs.getString("ubicacion"));
+                m.put("estado", rs.getString("estado"));
+                m.put("litros", rs.getDouble("cant_agua"));
+                m.put("ultimaConexion", rs.getString("ultima_conexion"));
+                m.put("registrada", rs.getInt("registrada") == 1);
+                m.put("claveActiva", rs.getBoolean("clave_activa"));
+                m.put("claveRevocada", rs.getInt("clave_revocada") == 1);
+                m.put("alertaClima", rs.getInt("alerta_clima") == 1);
+                m.put("motivoClima", rs.getString("motivo_clima"));
+                items.add(m);
+            }
+        } catch (Exception e) {
+            System.err.println("API_Central: error leyendo WS: " + e.getMessage());
+        }
+        return items;
+    }
+
+    private synchronized List<Map<String, Object>> leerAuditoria(int limite) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        String sql = "SELECT id, fecha_hora, actor, ip_origen, accion, descripcion "
+                + "FROM Auditoria ORDER BY id DESC LIMIT ?";
+        try (PreparedStatement ps = conexion.prepareStatement(sql)) {
+            ps.setInt(1, Math.max(1, Math.min(500, limite)));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("id", rs.getInt("id"));
+                    m.put("fechaHora", rs.getString("fecha_hora"));
+                    m.put("actor", rs.getString("actor"));
+                    m.put("ipOrigen", rs.getString("ip_origen"));
+                    m.put("accion", rs.getString("accion"));
+                    m.put("descripcion", rs.getString("descripcion"));
+                    items.add(m);
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("API_Central: error leyendo auditoría: " + e.getMessage());
+        }
+        return items;
+    }
+
+    private synchronized List<Map<String, Object>> leerOperarios() {
+        List<Map<String, Object>> items = new ArrayList<>();
+        try (Statement s = conexion.createStatement();
+             ResultSet rs = s.executeQuery("SELECT id_operario, nombre FROM Operario ORDER BY id_operario")) {
+            while (rs.next()) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("idOperario", rs.getInt("id_operario"));
+                m.put("nombre", rs.getString("nombre"));
+                items.add(m);
+            }
+        } catch (Exception e) {
+            System.err.println("API_Central: error leyendo operarios: " + e.getMessage());
+        }
+        return items;
+    }
+
+    private synchronized List<Map<String, Object>> leerRiegos() {
+        List<Map<String, Object>> items = new ArrayList<>();
+        String sql = "SELECT request_id, operator_id, ws_id, duration_seconds, status, created_at, updated_at "
+                + "FROM SolicitudRiego "
+                + "WHERE UPPER(status) NOT IN ('COMPLETED','REJECTED','FAILED','CANCELLED') "
+                + "ORDER BY updated_at DESC LIMIT 100";
+        try (Statement s = conexion.createStatement(); ResultSet rs = s.executeQuery(sql)) {
+            while (rs.next()) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("requestId", rs.getString("request_id"));
+                m.put("idOperario", rs.getInt("operator_id"));
+                m.put("idWs", rs.getInt("ws_id"));
+                m.put("duracionSegundos", rs.getInt("duration_seconds"));
+                m.put("estado", rs.getString("status"));
+                m.put("creado", rs.getString("created_at"));
+                items.add(m);
+            }
+        } catch (Exception e) {
+            System.err.println("API_Central: error leyendo riegos: " + e.getMessage());
+        }
+        return items;
+    }
+
+    private synchronized List<Map<String, Object>> leerClima() {
+        List<Map<String, Object>> items = new ArrayList<>();
+        try (Statement s = conexion.createStatement();
+             ResultSet rs = s.executeQuery(
+                     "SELECT ciudad, alerta, motivo, temperatura, lluvia, actualizado FROM AlertaClima ORDER BY ciudad")) {
+            while (rs.next()) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("ciudad", rs.getString("ciudad"));
+                m.put("alerta", rs.getInt("alerta") != 0);
+                m.put("motivo", rs.getString("motivo"));
+                m.put("temperatura", rs.getDouble("temperatura"));
+                m.put("lluvia", rs.getInt("lluvia") != 0);
+                m.put("actualizado", rs.getString("actualizado"));
+                items.add(m);
+            }
+        } catch (Exception e) {
+            System.err.println("API_Central: error leyendo clima: " + e.getMessage());
+        }
+        return items;
+    }
+
+    private synchronized void guardarAlerta(String ciudad, boolean alerta, String motivo,
+                                            double temperatura, boolean lluvia) {
+        String sql = "INSERT INTO AlertaClima (ciudad, alerta, motivo, temperatura, lluvia, actualizado) "
+                + "VALUES (?,?,?,?,?,?) "
+                + "ON CONFLICT(ciudad) DO UPDATE SET alerta=excluded.alerta, motivo=excluded.motivo, "
+                + "temperatura=excluded.temperatura, lluvia=excluded.lluvia, actualizado=excluded.actualizado";
+        try (PreparedStatement ps = conexion.prepareStatement(sql)) {
+            ps.setString(1, ciudad);
+            ps.setInt(2, alerta ? 1 : 0);
+            ps.setString(3, motivo == null ? "" : motivo);
+            ps.setDouble(4, Double.isFinite(temperatura) ? temperatura : 0.0);
+            ps.setInt(5, lluvia ? 1 : 0);
+            ps.setString(6, Instant.now().toString());
+            ps.executeUpdate();
+        } catch (Exception e) {
+            System.err.println("API_Central: error guardando alerta: " + e.getMessage());
+        }
+    }
+
+    // ------------------------------------------------------------------ Kafka (opcional)
+
+    private static boolean alertasKafkaHabilitadas() {
+        String configurado = System.getenv("WM_ALERT_KAFKA");
+        return configurado != null && Boolean.parseBoolean(configurado.trim());
+    }
+
+    private KafkaProducer<String, String> crearProductorAlertas() {
+        String host = env("WM_KAFKA_HOST", "localhost").trim();
+        int puerto = envInt("WM_KAFKA_PORT", 9092);
+        String bootstrap = host.contains(":") && !host.startsWith("[")
+                ? "[" + host + "]:" + puerto : host + ":" + puerto;
+        Properties p = new Properties();
+        p.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+        p.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        p.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        p.put(ProducerConfig.ACKS_CONFIG, "all");
+        p.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, "5000");
+        return new KafkaProducer<>(p);
+    }
+
+    private void publicarAlertaKafka(String ciudad, boolean alerta, String motivo,
+                                     double temperatura, boolean lluvia) {
+        if (productorAlertas == null) return;
+        try {
+            Map<String, Object> carga = new LinkedHashMap<>();
+            carga.put("type", alerta ? "ALERTA_CLIMA" : "CANCELAR_ALERTA");
+            carga.put("ciudad", ciudad);
+            carga.put("motivo", motivo == null ? "" : motivo);
+            carga.put("temperatura", temperatura);
+            carga.put("lluvia", lluvia);
+            carga.put("createdAt", Instant.now().toString());
+            String textoJson = JSON.writeValueAsString(carga);
+            productorAlertas.send(new ProducerRecord<>("wm.central.alertas", ciudad, textoJson),
+                    (metadatos, excepcion) -> {
+                        if (excepcion != null) {
+                            System.err.println("API_Central: no se pudo publicar la alerta en Kafka: "
+                                    + excepcion.getMessage());
+                        }
+                    });
+        } catch (Exception e) {
+            System.err.println("API_Central: error publicando alerta en Kafka: " + e.getMessage());
+        }
+    }
+
+    // ------------------------------------------------------------------ HTTP (apoyo)
+
+    private interface Accion {
+        void ejecutar() throws IOException;
+    }
+
+    private void manejar(HttpExchange ex, String metodo, Accion accion) throws IOException {
+        cors(ex);
+        if ("OPTIONS".equalsIgnoreCase(ex.getRequestMethod())) {
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
+            return;
+        }
+        if (!metodo.equalsIgnoreCase(ex.getRequestMethod())) {
+            responder(ex, 405, Map.of("error", "Método no permitido. Use " + metodo + "."));
+            return;
+        }
+        try {
+            accion.ejecutar();
+        } catch (Exception e) {
+            System.err.println("API_Central: error en " + ex.getRequestURI() + ": " + e.getMessage());
+            try {
+                responder(ex, 500, Map.of("error", e.getMessage() == null ? "Error interno" : e.getMessage()));
+            } catch (IOException ignorada) { }
+        }
+    }
+
+    private void cors(HttpExchange ex) {
+        ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        ex.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, PUT, DELETE, POST, OPTIONS");
+        ex.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
+    }
+
+    private void responder(HttpExchange ex, int codigo, Object objeto) throws IOException {
+        byte[] bytes = objeto == null ? new byte[0] : JSON.writeValueAsBytes(objeto);
+        cors(ex);
+        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        ex.sendResponseHeaders(codigo, bytes.length);
+        if (bytes.length > 0) {
+            try (OutputStream out = ex.getResponseBody()) {
+                out.write(bytes);
+            }
+        }
+        ex.close();
+    }
+
+    // ------------------------------------------------------------------ Utilidades
+
+    private static String texto(Object valor) {
+        return valor == null ? null : String.valueOf(valor);
+    }
+
+    private static double numero(Object valor, double porDefecto) {
+        if (valor instanceof Number) return ((Number) valor).doubleValue();
+        if (valor != null) {
+            try { return Double.parseDouble(String.valueOf(valor)); } catch (Exception e) { }
+        }
+        return porDefecto;
+    }
+
+    private static String env(String nombre, String porDefecto) {
+        String v = System.getenv(nombre);
+        return v == null || v.trim().isEmpty() ? porDefecto : v;
+    }
+
+    private static int envInt(String nombre, int porDefecto) {
+        try { return Integer.parseInt(env(nombre, Integer.toString(porDefecto))); }
+        catch (NumberFormatException e) { return porDefecto; }
+    }
+
+    private static String buscarRutaBaseDatos() {
+        String[] candidatas = {
+                "database/watermanagement.db",
+                "../database/watermanagement.db",
+                "../../database/watermanagement.db"
+        };
+        for (String candidata : candidatas) {
+            if (Files.isRegularFile(Paths.get(candidata))) return candidata;
+        }
+        for (String candidata : candidatas) {
+            Path padre = Paths.get(candidata).toAbsolutePath().normalize().getParent();
+            if (padre != null && Files.isDirectory(padre)) return candidata;
+        }
+        return candidatas[0];
+    }
+}
+```
 
 ## WM_Central/src/BaseDatos.java
 
 ```java
+import java.io.BufferedWriter;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -20,28 +521,82 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Capa SQLite compartida por los hilos; los métodos están sincronizados. */
+/** Capa SQLite compartida por los hilos y servicios; los métodos están sincronizados. */
 public final class BaseDatos implements AutoCloseable {
     private final Connection conexion;
+    private final Path ficheroAuditoria;
 
     public BaseDatos(String rutaBD) {
         try {
+            Path ruta = Paths.get(rutaBD);
+            Path padre = ruta.toAbsolutePath().getParent();
+            if (padre != null) Files.createDirectories(padre);
+
+            String auditEnv = System.getenv("WM_AUDIT_LOG_PATH");
+            this.ficheroAuditoria = Paths.get(auditEnv == null || auditEnv.trim().isEmpty()
+                    ? "logs/auditoria.log" : auditEnv.trim());
+            if (this.ficheroAuditoria.toAbsolutePath().getParent() != null) {
+                Files.createDirectories(this.ficheroAuditoria.toAbsolutePath().getParent());
+            }
+
             conexion = DriverManager.getConnection("jdbc:sqlite:" + rutaBD);
             try (Statement s = conexion.createStatement()) {
                 s.execute("PRAGMA busy_timeout=5000");
                 s.execute("PRAGMA journal_mode=WAL");
                 s.execute("PRAGMA foreign_keys=ON");
-                s.execute("CREATE TABLE IF NOT EXISTS WS (id_ws INTEGER PRIMARY KEY, ubicacion TEXT NOT NULL, ultima_conexion TEXT, estado TEXT NOT NULL DEFAULT 'DESCONECTADA', cant_agua REAL NOT NULL DEFAULT 0)");
+                s.execute("CREATE TABLE IF NOT EXISTS WS ("
+                        + "id_ws INTEGER PRIMARY KEY, "
+                        + "ubicacion TEXT NOT NULL, "
+                        + "ultima_conexion TEXT, "
+                        + "estado TEXT NOT NULL DEFAULT 'DESCONECTADA', "
+                        + "cant_agua REAL NOT NULL DEFAULT 0, "
+                        + "credencial_hash TEXT, "
+                        + "credencial_expira TEXT, "
+                        + "registrada INTEGER NOT NULL DEFAULT 0, "
+                        + "clave_simetrica TEXT, "
+                        + "clave_revocada INTEGER NOT NULL DEFAULT 0, "
+                        + "alerta_clima INTEGER NOT NULL DEFAULT 0, "
+                        + "motivo_clima TEXT)");
                 s.execute("CREATE TABLE IF NOT EXISTS Operario (id_operario INTEGER PRIMARY KEY, nombre TEXT NOT NULL)");
-                s.execute("CREATE TABLE IF NOT EXISTS SolicitudRiego (request_id TEXT PRIMARY KEY, operator_id INTEGER NOT NULL, ws_id INTEGER NOT NULL, duration_seconds INTEGER NOT NULL, status TEXT NOT NULL, terminal_event TEXT, terminal_sent INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)");
+                s.execute("CREATE TABLE IF NOT EXISTS SolicitudRiego ("
+                        + "request_id TEXT PRIMARY KEY, "
+                        + "operator_id INTEGER NOT NULL, "
+                        + "ws_id INTEGER NOT NULL, "
+                        + "duration_seconds INTEGER NOT NULL, "
+                        + "status TEXT NOT NULL, "
+                        + "terminal_event TEXT, "
+                        + "terminal_sent INTEGER NOT NULL DEFAULT 0, "
+                        + "created_at TEXT NOT NULL, "
+                        + "updated_at TEXT NOT NULL)");
+                s.execute("CREATE TABLE IF NOT EXISTS AlertaClima ("
+                        + "ciudad TEXT PRIMARY KEY, "
+                        + "alerta INTEGER NOT NULL DEFAULT 0, "
+                        + "motivo TEXT, "
+                        + "temperatura REAL, "
+                        + "lluvia INTEGER NOT NULL DEFAULT 0, "
+                        + "actualizado TEXT)");
+                s.execute("CREATE TABLE IF NOT EXISTS Auditoria ("
+                        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        + "fecha_hora TEXT NOT NULL, "
+                        + "actor TEXT NOT NULL, "
+                        + "ip_origen TEXT NOT NULL, "
+                        + "accion TEXT NOT NULL, "
+                        + "descripcion TEXT NOT NULL)");
             }
             asegurarColumna("WS", "ultima_conexion", "TEXT");
             asegurarColumna("WS", "estado", "TEXT NOT NULL DEFAULT 'DESCONECTADA'");
             asegurarColumna("WS", "cant_agua", "REAL NOT NULL DEFAULT 0");
+            asegurarColumna("WS", "credencial_hash", "TEXT");
+            asegurarColumna("WS", "credencial_expira", "TEXT");
+            asegurarColumna("WS", "registrada", "INTEGER NOT NULL DEFAULT 0");
+            asegurarColumna("WS", "clave_simetrica", "TEXT");
+            asegurarColumna("WS", "clave_revocada", "INTEGER NOT NULL DEFAULT 0");
+            asegurarColumna("WS", "alerta_clima", "INTEGER NOT NULL DEFAULT 0");
+            asegurarColumna("WS", "motivo_clima", "TEXT");
             asegurarColumna("SolicitudRiego", "terminal_event", "TEXT");
             asegurarColumna("SolicitudRiego", "terminal_sent", "INTEGER NOT NULL DEFAULT 0");
             System.out.println("Conectado con la base de datos SQLite: " + rutaBD);
-        } catch (SQLException e) {
+        } catch (Exception e) {
             throw new IllegalStateException("No se pudo abrir o preparar la base de datos SQLite: " + e.getMessage(), e);
         }
     }
@@ -81,6 +636,186 @@ public final class BaseDatos implements AutoCloseable {
         } catch (SQLException e) { System.err.println("Error buscando WS: " + e.getMessage()); return false; }
     }
 
+    public synchronized boolean estaRegistradaEnRegistry(int id) {
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "SELECT registrada, credencial_hash FROM WS WHERE id_ws=?")) {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return false;
+                String hash = rs.getString("credencial_hash");
+                return rs.getInt("registrada") == 1 && hash != null && !hash.trim().isEmpty();
+            }
+        } catch (SQLException e) {
+            System.err.println("Error comprobando registro en WM_Registry: " + e.getMessage());
+            return false;
+        }
+    }
+
+    public synchronized String obtenerCredencialHash(int id) {
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "SELECT credencial_hash FROM WS WHERE id_ws=? AND registrada=1")) {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return null;
+                String h = rs.getString("credencial_hash");
+                return h == null || h.trim().isEmpty() ? null : h.trim();
+            }
+        } catch (SQLException e) {
+            System.err.println("Error leyendo credencial_hash de WS: " + e.getMessage());
+            return null;
+        }
+    }
+
+    /** Indica si la credencial emitida por WM_Registry para esta WS ya ha caducado. */
+    public synchronized boolean credencialCaducada(int id) {
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "SELECT credencial_expira FROM WS WHERE id_ws=? AND registrada=1")) {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return false;
+                String expira = rs.getString("credencial_expira");
+                if (expira == null || expira.trim().isEmpty()) return false;
+                try {
+                    return Instant.parse(expira.trim()).isBefore(Instant.now());
+                } catch (Exception e) {
+                    return true; // fecha ilegible => tratar como caducada
+                }
+            }
+        } catch (SQLException e) {
+            System.err.println("Error comprobando caducidad de credencial de WS: " + e.getMessage());
+            return false;
+        }
+    }
+
+    public synchronized boolean guardarClaveSimetrica(int id, String claveSimetrica) {
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "UPDATE WS SET clave_simetrica=?, clave_revocada=0, ultima_conexion=? WHERE id_ws=?")) {
+            ps.setString(1, claveSimetrica);
+            ps.setString(2, Instant.now().toString());
+            ps.setInt(3, id);
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            System.err.println("Error guardando clave simétrica de WS: " + e.getMessage());
+            return false;
+        }
+    }
+
+    public synchronized String obtenerClaveSimetrica(int id) {
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "SELECT clave_simetrica, clave_revocada FROM WS WHERE id_ws=?")) {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return null;
+                if (rs.getInt("clave_revocada") != 0) return null;
+                String k = rs.getString("clave_simetrica");
+                return k == null || k.trim().isEmpty() ? null : k.trim();
+            }
+        } catch (SQLException e) {
+            System.err.println("Error obteniendo clave simétrica de WS: " + e.getMessage());
+            return null;
+        }
+    }
+
+    public synchronized boolean revocarClaveSimetrica(int id) {
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "UPDATE WS SET clave_simetrica=NULL, clave_revocada=1, estado='FUERA_SERVICIO', ultima_conexion=? WHERE id_ws=?")) {
+            ps.setString(1, Instant.now().toString());
+            ps.setInt(2, id);
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            System.err.println("Error revocando clave simétrica de WS: " + e.getMessage());
+            return false;
+        }
+    }
+
+    public synchronized boolean actualizarEstadoAlertaClimaWS(int id, boolean alerta, String motivo) {
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "UPDATE WS SET alerta_clima=?, motivo_clima=? WHERE id_ws=?")) {
+            ps.setInt(1, alerta ? 1 : 0);
+            ps.setString(2, motivo);
+            ps.setInt(3, id);
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            System.err.println("Error actualizando alerta_clima en WS: " + e.getMessage());
+            return false;
+        }
+    }
+
+    public synchronized List<Map<String, Object>> listarAlertasClima() {
+        List<Map<String, Object>> items = new ArrayList<>();
+        try (Statement s = conexion.createStatement();
+             ResultSet rs = s.executeQuery(
+                     "SELECT ciudad, alerta, motivo, temperatura, lluvia, actualizado FROM AlertaClima ORDER BY ciudad")) {
+            while (rs.next()) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("ciudad", rs.getString("ciudad"));
+                m.put("alerta", rs.getInt("alerta") != 0);
+                m.put("motivo", rs.getString("motivo"));
+                m.put("temperatura", rs.getDouble("temperatura"));
+                m.put("lluvia", rs.getInt("lluvia") != 0);
+                m.put("actualizado", rs.getString("actualizado"));
+                items.add(m);
+            }
+        } catch (SQLException e) {
+            System.err.println("Error listando alertas climáticas: " + e.getMessage());
+        }
+        return items;
+    }
+
+    public synchronized void registrarAuditoria(String actor, String ipOrigen, String accion, String descripcion) {
+        String ahora = Instant.now().toString();
+        String quien = actor == null || actor.trim().isEmpty() ? "SISTEMA" : actor.trim();
+        String desde = ipOrigen == null || ipOrigen.trim().isEmpty() ? "local" : ipOrigen.trim();
+        String que = accion == null || accion.trim().isEmpty() ? "EVENTO" : accion.trim();
+        String detalle = descripcion == null ? "" : descripcion.trim();
+
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "INSERT INTO Auditoria(fecha_hora,actor,ip_origen,accion,descripcion) VALUES(?,?,?,?,?)")) {
+            ps.setString(1, ahora);
+            ps.setString(2, quien);
+            ps.setString(3, desde);
+            ps.setString(4, que);
+            ps.setString(5, detalle);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            System.err.println("Error guardando auditoría en SQLite: " + e.getMessage());
+        }
+
+        String linea = String.format("[%s] | QUIEN=%s | DESDE=%s | ACCION=%s | DETALLE=%s",
+                ahora, quien, desde, que, detalle);
+        System.out.println("[AUDITORIA] " + linea);
+        try (BufferedWriter w = Files.newBufferedWriter(ficheroAuditoria, StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
+            w.write(linea);
+            w.newLine();
+        } catch (Exception e) {
+            System.err.println("Error escribiendo fichero de auditoría: " + e.getMessage());
+        }
+    }
+
+    public synchronized List<Map<String, Object>> listarAuditoria(int limite) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        String sql = "SELECT id, fecha_hora, actor, ip_origen, accion, descripcion FROM Auditoria ORDER BY id DESC LIMIT ?";
+        try (PreparedStatement ps = conexion.prepareStatement(sql)) {
+            ps.setInt(1, Math.max(1, limite));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("id", rs.getInt("id"));
+                    m.put("fechaHora", rs.getString("fecha_hora"));
+                    m.put("actor", rs.getString("actor"));
+                    m.put("ipOrigen", rs.getString("ip_origen"));
+                    m.put("accion", rs.getString("accion"));
+                    m.put("descripcion", rs.getString("descripcion"));
+                    items.add(m);
+                }
+            }
+        } catch (SQLException e) {
+            System.err.println("Error listando auditoría: " + e.getMessage());
+        }
+        return items;
+    }
+
     public synchronized boolean buscarWS(int id) {
         Map<String, Object> ws = obtenerWS(id);
         if (ws == null) return false;
@@ -90,29 +825,50 @@ public final class BaseDatos implements AutoCloseable {
     }
 
     public synchronized Map<String, Object> obtenerWS(int id) {
-        try (PreparedStatement ps = conexion.prepareStatement("SELECT id_ws, ubicacion, ultima_conexion, estado, cant_agua FROM WS WHERE id_ws=?")) {
-            ps.setInt(1, id); try (ResultSet rs = ps.executeQuery()) {
+        String sql = "SELECT id_ws, ubicacion, ultima_conexion, estado, cant_agua, credencial_hash, "
+                + "registrada, clave_simetrica, clave_revocada, alerta_clima, motivo_clima FROM WS WHERE id_ws=?";
+        try (PreparedStatement ps = conexion.prepareStatement(sql)) {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) return null;
-                Map<String, Object> m = new LinkedHashMap<>();
-                m.put("wsId", rs.getInt("id_ws")); m.put("location", rs.getString("ubicacion"));
-                m.put("lastConnection", rs.getString("ultima_conexion")); m.put("state", rs.getString("estado"));
-                m.put("volumeLitres", rs.getDouble("cant_agua")); return m;
+                return mapearFilaWS(rs);
             }
-        } catch (SQLException e) { System.err.println("Error consultando WS: " + e.getMessage()); return null; }
+        } catch (SQLException e) {
+            System.err.println("Error consultando WS: " + e.getMessage());
+            return null;
+        }
     }
 
     public synchronized List<Map<String, Object>> listarWS() {
         List<Map<String, Object>> items = new ArrayList<>();
-        try (Statement s = conexion.createStatement(); ResultSet rs = s.executeQuery("SELECT id_ws, ubicacion, ultima_conexion, estado, cant_agua FROM WS ORDER BY id_ws")) {
+        String sql = "SELECT id_ws, ubicacion, ultima_conexion, estado, cant_agua, credencial_hash, "
+                + "registrada, clave_simetrica, clave_revocada, alerta_clima, motivo_clima FROM WS ORDER BY id_ws";
+        try (Statement s = conexion.createStatement(); ResultSet rs = s.executeQuery(sql)) {
             while (rs.next()) {
-                Map<String, Object> m = new LinkedHashMap<>();
-                m.put("wsId", rs.getInt("id_ws")); m.put("location", rs.getString("ubicacion"));
-                m.put("lastConnection", rs.getString("ultima_conexion")); m.put("state", rs.getString("estado"));
-                m.put("volumeLitres", rs.getDouble("cant_agua"));
-                String st = rs.getString("estado"); m.put("available", "ACTIVADA".equalsIgnoreCase(st)); items.add(m);
+                items.add(mapearFilaWS(rs));
             }
-        } catch (SQLException e) { System.err.println("Error listando WS: " + e.getMessage()); }
+        } catch (SQLException e) {
+            System.err.println("Error listando WS: " + e.getMessage());
+        }
         return items;
+    }
+
+    private static Map<String, Object> mapearFilaWS(ResultSet rs) throws SQLException {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("wsId", rs.getInt("id_ws"));
+        m.put("location", rs.getString("ubicacion"));
+        m.put("lastConnection", rs.getString("ultima_conexion"));
+        String st = rs.getString("estado");
+        m.put("state", st);
+        m.put("volumeLitres", rs.getDouble("cant_agua"));
+        m.put("available", "ACTIVADA".equalsIgnoreCase(st));
+        m.put("registrada", rs.getInt("registrada") == 1);
+        m.put("credencialHash", rs.getString("credencial_hash"));
+        m.put("claveSimetrica", rs.getString("clave_simetrica"));
+        m.put("claveRevocada", rs.getInt("clave_revocada") == 1);
+        m.put("alertaClima", rs.getInt("alerta_clima") == 1);
+        m.put("motivoClima", rs.getString("motivo_clima"));
+        return m;
     }
 
     public synchronized List<Map<String, Object>> listarWSDisponibles() {
@@ -254,9 +1010,7 @@ public final class BaseDatos implements AutoCloseable {
         catch (SQLException e) { System.err.println("Error cerrando SQLite: " + e.getMessage()); }
     }
 }
-
 ```
-
 
 ## WM_Central/src/CentralFrame.java
 
@@ -299,13 +1053,11 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Panel gráfico de WM_Central.
+ * Panel gráfico de WM_Central (Release 2).
  *
- * Cada estación se muestra como una tarjeta con el color exigido:
- * Available (verde), Watering (verde parpadeante, con caudal, volumen acumulado y
- * operario), Leak (rojo), Out of Service (naranja) y Disconnected (gris).
- * El panel administrativo permite registrar operarios, iniciar riegos y enviar
- * órdenes de bloqueo, activación y parada sin usar la consola.
+ * Muestra cada estación con su estado y color exigido, el estado del registro/clave
+ * simétrica y las alertas climáticas de WM_W. Incluye el botón para restaurar/revocar
+ * claves de una WS y el visor del registro estructurado de auditoría.
  */
 final class CentralFrame extends JFrame {
 
@@ -334,12 +1086,13 @@ final class CentralFrame extends JFrame {
     private final JTextField campoWsRiego = new JTextField("0", 6);
     private final JTextField campoDuracionRiego = new JTextField("10", 6);
     private final JTextField campoWsControl = new JTextField("0", 6);
+    private final JTextField campoWsClaves = new JTextField("0", 6);
 
     private boolean parpadeo;
     private boolean vaciaMostrada;
 
     CentralFrame(CentralService central, int puertoSocket, String anfitrionKafka, int puertoKafka, String rutaBd) {
-        super("WM_Central - Panel de estaciones");
+        super("WM_Central (Release 2) - Panel de estaciones");
         this.central = central;
 
         setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
@@ -367,9 +1120,9 @@ final class CentralFrame extends JFrame {
         etiquetaVacia.setFont(new Font("SansSerif", Font.PLAIN, 15));
 
         Rectangle pantalla = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
-        setSize(Math.min(1180, Math.max(900, pantalla.width - 40)),
-                Math.min(760, Math.max(520, pantalla.height - 40)));
-        setMinimumSize(new Dimension(860, 500));
+        setSize(Math.min(1220, Math.max(920, pantalla.width - 40)),
+                Math.min(780, Math.max(540, pantalla.height - 40)));
+        setMinimumSize(new Dimension(880, 520));
         setLocationRelativeTo(null);
 
         refrescar();
@@ -380,15 +1133,13 @@ final class CentralFrame extends JFrame {
         }).start();
     }
 
-    // ------------------------------------------------------------------ Layout
-
     private JComponent cabecera(int puertoSocket, String anfitrionKafka, int puertoKafka, String rutaBd) {
         JPanel panel = new JPanel(new BorderLayout(16, 0));
         panel.setBackground(FONDO_PANEL);
         panel.setBorder(new EmptyBorder(12, 18, 12, 18));
 
-        JLabel titulo = new JLabel("WM_Central");
-        titulo.setFont(new Font("SansSerif", Font.BOLD, 24));
+        JLabel titulo = new JLabel("WM_Central · Release 2 (AES-256-GCM + Registry + Clima)");
+        titulo.setFont(new Font("SansSerif", Font.BOLD, 21));
         titulo.setForeground(TEXTO);
 
         JLabel subtitulo = new JLabel("Socket " + puertoSocket + "  ·  Kafka " + anfitrionKafka + ":" + puertoKafka
@@ -429,7 +1180,7 @@ final class CentralFrame extends JFrame {
         panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
         panel.setBackground(FONDO_PANEL);
         panel.setBorder(new EmptyBorder(12, 12, 12, 12));
-        panel.setPreferredSize(new Dimension(340, 0));
+        panel.setPreferredSize(new Dimension(350, 0));
 
         JButton botonRegistrar = new JButton("Registrar operario");
         botonRegistrar.addActionListener(e -> registrarOperario());
@@ -439,9 +1190,8 @@ final class CentralFrame extends JFrame {
         JPanel formularioOperarios = formulario(
                 etiqueta("ID:"), campoIdOperario,
                 etiqueta("Nombre:"), campoNombreOperario);
-        JPanel botonesOperarios = botones(botonRegistrar, botonVerOperarios);
-        panel.add(seccion("Operarios", formularioOperarios, botonesOperarios));
-        panel.add(Box.createVerticalStrut(10));
+        panel.add(seccion("Operarios", formularioOperarios, botones(botonRegistrar, botonVerOperarios)));
+        panel.add(Box.createVerticalStrut(8));
 
         JButton botonRegar = new JButton("Iniciar riego");
         botonRegar.addActionListener(e -> iniciarRiego());
@@ -449,7 +1199,7 @@ final class CentralFrame extends JFrame {
                 etiqueta("WS (0 = todas):"), campoWsRiego,
                 etiqueta("Duración (s):"), campoDuracionRiego);
         panel.add(seccion("Riego administrativo", formularioRiego, botones(botonRegar)));
-        panel.add(Box.createVerticalStrut(10));
+        panel.add(Box.createVerticalStrut(8));
 
         JButton botonBloquear = new JButton("Bloquear");
         botonBloquear.addActionListener(e -> enviarControl("BLOCK_WS", "bloqueo"));
@@ -460,7 +1210,16 @@ final class CentralFrame extends JFrame {
         JPanel formularioControl = formulario(etiqueta("WS (0 = todas):"), campoWsControl);
         panel.add(seccion("Control de estaciones", formularioControl,
                 botones(botonBloquear, botonActivar, botonParar)));
-        panel.add(Box.createVerticalStrut(10));
+        panel.add(Box.createVerticalStrut(8));
+
+        JButton botonRestaurarClave = new JButton("Restaurar / revocar claves");
+        botonRestaurarClave.addActionListener(e -> restaurarClaves());
+        JButton botonAuditoria = new JButton("Ver auditoría");
+        botonAuditoria.addActionListener(e -> mostrarAuditoria());
+        JPanel formularioClaves = formulario(etiqueta("WS (0 = todas):"), campoWsClaves);
+        panel.add(seccion("Seguridad y Auditoría", formularioClaves,
+                botones(botonRestaurarClave, botonAuditoria)));
+        panel.add(Box.createVerticalStrut(8));
 
         JButton botonActualizar = new JButton("Actualizar panel");
         botonActualizar.addActionListener(e -> {
@@ -470,8 +1229,8 @@ final class CentralFrame extends JFrame {
         panel.add(seccion("Vista", botones(botonActualizar)));
 
         panel.add(Box.createVerticalGlue());
-        JLabel sugerencia = new JLabel("<html><div style='width:280px'>Las órdenes se entregan a la "
-                + "estación en la siguiente comprobación de estado (1 s).</div></html>");
+        JLabel sugerencia = new JLabel("<html><div style='width:290px'>Al restaurar claves se borra la clave "
+                + "simétrica de la WS y pasa a Out of Service hasta que WM_WS_M se reautentique.</div></html>");
         sugerencia.setForeground(ATENUADO);
         sugerencia.setFont(new Font("SansSerif", Font.PLAIN, 11));
         sugerencia.setAlignmentX(Component.LEFT_ALIGNMENT);
@@ -552,8 +1311,6 @@ final class CentralFrame extends JFrame {
         return etiqueta;
     }
 
-    // ------------------------------------------------------------------ Refresco
-
     private void refrescarAhora() {
         refrescar();
     }
@@ -604,8 +1361,6 @@ final class CentralFrame extends JFrame {
         panelEstaciones.repaint();
     }
 
-    // ------------------------------------------------------------------ Acciones
-
     private void registrarOperario() {
         int id = leerEntero(campoIdOperario, "ID de operario", true);
         if (id < 0) return;
@@ -649,6 +1404,50 @@ final class CentralFrame extends JFrame {
         dialogo.setVisible(true);
     }
 
+    private void restaurarClaves() {
+        int idWs = leerEntero(campoWsClaves, "ID de WS", false);
+        if (idWs < 0) return;
+        boolean ok = central.restaurarClavesWS(idWs);
+        if (ok) {
+            estado("Clave simétrica restaurada/revocada para "
+                    + (idWs == 0 ? "todas las WS" : "WS " + idWs)
+                    + "; pasa a Out of Service hasta reautenticarse.");
+        } else {
+            error("No se pudo restaurar la clave para la WS indicada.");
+        }
+        refrescarAhora();
+    }
+
+    private void mostrarAuditoria() {
+        List<Map<String, Object>> eventos = central.listarAuditoria(100);
+        DefaultTableModel modelo = new DefaultTableModel(
+                new Object[]{"Fecha/Hora", "Quién", "Desde (IP)", "Acción", "Descripción"}, 0) {
+            @Override public boolean isCellEditable(int fila, int columna) { return false; }
+        };
+        for (Map<String, Object> ev : eventos) {
+            modelo.addRow(new Object[]{
+                    ev.get("fechaHora"), ev.get("actor"), ev.get("ipOrigen"),
+                    ev.get("accion"), ev.get("descripcion")
+            });
+        }
+        JTable tabla = new JTable(modelo);
+        tabla.setRowHeight(22);
+        JScrollPane desplazamiento = new JScrollPane(tabla);
+        desplazamiento.setPreferredSize(new Dimension(880, 380));
+
+        JDialog dialogo = new JDialog(this, "Registro estructurado de Auditoría", true);
+        dialogo.setLayout(new BorderLayout());
+        dialogo.add(desplazamiento, BorderLayout.CENTER);
+        JButton cerrar = new JButton("Cerrar");
+        cerrar.addActionListener(e -> dialogo.dispose());
+        JPanel pie = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+        pie.add(cerrar);
+        dialogo.add(pie, BorderLayout.SOUTH);
+        dialogo.pack();
+        dialogo.setLocationRelativeTo(this);
+        dialogo.setVisible(true);
+    }
+
     private void iniciarRiego() {
         int idWs = leerEntero(campoWsRiego, "ID de WS", false);
         if (idWs < 0) return;
@@ -661,7 +1460,7 @@ final class CentralFrame extends JFrame {
         boolean encolado = central.adminRiego(idWs, duracion);
         if (encolado) estado("Riego encolado para " + (idWs == 0 ? "todas las estaciones conectadas" : "WS " + idWs)
                 + " (" + duracion + " s).");
-        else error("No se pudo iniciar el riego: la estación no está conectada y disponible.");
+        else error("No se pudo iniciar el riego: la estación no está conectada y disponible (o tiene alerta/clave revocada).");
         refrescarAhora();
     }
 
@@ -679,9 +1478,7 @@ final class CentralFrame extends JFrame {
         try {
             int valor = Integer.parseInt(campo.getText().trim());
             if (positivo ? valor > 0 : valor >= 0) return valor;
-        } catch (NumberFormatException ignorada) {
-            // Se informa abajo con un mensaje uniforme.
-        }
+        } catch (NumberFormatException ignorada) { }
         error(nombre + ": introduce un entero " + (positivo ? "positivo." : "mayor o igual que cero."));
         return -1;
     }
@@ -694,8 +1491,6 @@ final class CentralFrame extends JFrame {
         etiquetaEstado.setText(mensaje);
         JOptionPane.showMessageDialog(this, mensaje, "WM_Central", JOptionPane.WARNING_MESSAGE);
     }
-
-    // ------------------------------------------------------------------ Tarjeta
 
     private static final class TarjetaEstacion extends JPanel {
         private final JLabel etiquetaId = new JLabel();
@@ -766,9 +1561,9 @@ final class CentralFrame extends JFrame {
                     detalle3.setText("Operario: " + (estacion.idOperario > 0 ? estacion.idOperario : "-"));
                     break;
                 case "ACTIVADA":
-                    detalle1.setText("Disponible para riego");
-                    detalle2.setText(" ");
-                    detalle3.setText(" ");
+                    detalle1.setText("Disponible · Canal cifrado AES-256");
+                    detalle2.setText(estacion.registrada ? "Registry: dada de alta" : "Registry: no registrada");
+                    detalle3.setText(estacion.alertaClima != null ? "Clima: " + estacion.alertaClima : "Clima: favorable");
                     break;
                 case "FUGA":
                     detalle1.setText("Fuga/avería detectada");
@@ -776,14 +1571,22 @@ final class CentralFrame extends JFrame {
                     detalle3.setText(" ");
                     break;
                 case "FUERA_SERVICIO":
-                    detalle1.setText("Estación bloqueada");
-                    detalle2.setText("No acepta nuevos riegos");
+                    if (estacion.claveRevocada) {
+                        detalle1.setText("Clave simétrica revocada");
+                        detalle2.setText("Requiere reautenticación de WS");
+                    } else if (estacion.alertaClima != null) {
+                        detalle1.setText("Suspendida por alerta climática");
+                        detalle2.setText(estacion.alertaClima);
+                    } else {
+                        detalle1.setText("Estación bloqueada");
+                        detalle2.setText("No acepta nuevos riegos");
+                    }
                     detalle3.setText(" ");
                     break;
                 default:
                     detalle1.setText("Sin conexión con el monitor");
-                    detalle2.setText(" ");
-                    detalle3.setText(" ");
+                    detalle2.setText(estacion.registrada ? "Registry: dada de alta" : "Registry: sin alta");
+                    detalle3.setText(estacion.alertaClima != null ? "Clima: " + estacion.alertaClima : " ");
                     break;
             }
             if (estacion.controlPendiente != null) {
@@ -815,9 +1618,7 @@ final class CentralFrame extends JFrame {
         }
     }
 }
-
 ```
-
 
 ## WM_Central/src/CentralService.java
 
@@ -838,14 +1639,12 @@ import org.apache.kafka.common.errors.TopicExistsException;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 
-import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -853,24 +1652,30 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Lógica de CENTRAL: sockets de monitorización, coordinación de riegos y Kafka. */
+/**
+ * Lógica de CENTRAL (Release 2): sockets cifrados con AES-256-GCM, autenticación con
+ * credenciales de WM_Registry, revocación/restauración de claves simétricas, reacción a
+ * alertas climáticas de WM_W (vía API_Central / SQLite / Kafka), coordinación de riegos
+ * y registro estructurado de auditoría.
+ */
 public final class CentralService implements AutoCloseable {
     public static final String TOPICO_SOLICITUDES = "wm.riego.solicitudes";
     public static final String TOPICO_RESPUESTAS = "wm.riego.respuestas";
     public static final String TOPICO_LATIDO = "wm.central.latido";
+    public static final String TOPICO_ALERTAS = "wm.central.alertas";
 
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final TypeReference<Map<String, Object>> TIPO_MAPA = new TypeReference<Map<String, Object>>() { };
@@ -887,16 +1692,17 @@ public final class CentralService implements AutoCloseable {
     private volatile String firmaPanel = "";
     private final ConcurrentMap<Integer, RiegoActivo> activosPorWs = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, RiegoActivo> activosPorSolicitud = new ConcurrentHashMap<>();
-    // Bloquea nuevos riegos mientras una orden administrativa espera confirmación de la WS.
     private final ConcurrentMap<Integer, ControlPendiente> controlesPendientes = new ConcurrentHashMap<>();
-    // Órdenes pendientes de entregar a cada WS. Viajan dentro de la respuesta al STATUS
-    // del monitor, de modo que no depende de Kafka y no se pierde ninguna transacción.
     private final ConcurrentMap<Integer, ConcurrentLinkedQueue<String>> comandosPendientes = new ConcurrentHashMap<>();
+
+    // Estado de seguridad y clima por WS (Release 2).
+    private final ConcurrentMap<Integer, Boolean> clavesRevocadas = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Integer, String> alertaClimaActivaPorWs = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Integer, Boolean> bloqueoClimaDiferido = new ConcurrentHashMap<>();
+
     private final ScheduledExecutorService planificador = Executors.newScheduledThreadPool(2, r -> {
         Thread t = new Thread(r, "wm-central-supervision"); t.setDaemon(true); return t;
     });
-    // Cola acotada para que una caída prolongada de Kafka no acumule eventos sin límite.
-    // Si se llena, la notificación terminal permanece pendiente en SQLite y se reintentará.
     private final ExecutorService buzonSalida = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(1000), r -> {
                 Thread t = new Thread(r, "wm-central-kafka-buzon"); t.setDaemon(true); return t;
@@ -928,19 +1734,104 @@ public final class CentralService implements AutoCloseable {
     }
 
     public void iniciar() {
+        auditar("WM_Central", "local", "ARRANQUE_CENTRAL",
+                "Servicio WM_Central iniciado (Kafka=" + servidoresKafka + ").");
         hiloKafka = new Thread(this::bucleConsumoKafka, "wm-central-kafka-consumidor");
         hiloKafka.setDaemon(true);
         hiloKafka.start();
         planificador.scheduleAtFixedRate(this::comprobarTimeouts, 1, 1, TimeUnit.SECONDS);
+        planificador.scheduleAtFixedRate(this::sincronizarAlertasClima, 1, 2, TimeUnit.SECONDS);
         planificador.scheduleAtFixedRate(this::reintentarEventosTerminales, 5, 5, TimeUnit.SECONDS);
         planificador.scheduleAtFixedRate(this::reconciliarSolicitudesHuerfanas, 20, 5, TimeUnit.SECONDS);
         planificador.scheduleAtFixedRate(this::publicarLatido, 0, 2, TimeUnit.SECONDS);
     }
 
+    // ------------------------------------------------------------ Auditoría y Seguridad
+
+    public void auditar(String actor, String ipOrigen, String accion, String descripcion) {
+        db.registrarAuditoria(actor, ipOrigen, accion, descripcion);
+    }
+
+    public List<Map<String, Object>> listarAuditoria(int limite) {
+        return db.listarAuditoria(limite);
+    }
+
+    public String obtenerCredencialHashRegistry(int idWs) {
+        return db.obtenerCredencialHash(idWs);
+    }
+
+    public boolean credencialCaducadaRegistry(int idWs) {
+        return db.credencialCaducada(idWs);
+    }
+
+    public boolean estaClaveRevocada(int idWs) {
+        if (Boolean.TRUE.equals(clavesRevocadas.get(idWs))) return true;
+        return db.obtenerClaveSimetrica(idWs) == null;
+    }
+
     /**
-     * Permite o deniega el registro de una WS. Por defecto se acepta cualquier WS con
-     * datos válidos; si se define WM_WS_ALLOWED_IDS (p. ej. "1,2,3") o
-     * WM_WS_REQUIRE_KNOWN=true solo se admiten las autorizadas.
+     * Revoca/restaura las claves simétricas de una WS concreta o de todas (idWs=0).
+     * Se borra la clave simétrica de la WS, la estación pasa a FUERA_SERVICIO (Out of Service)
+     * y se obliga a WM_WS_M a realizar una nueva autenticación para obtener una nueva clave.
+     */
+    public boolean restaurarClavesWS(int idWs) {
+        if (idWs < 0) {
+            System.out.println("El ID de WS debe ser positivo o 0 para todas las WS registradas.");
+            return false;
+        }
+        List<Integer> objetivos = new ArrayList<>();
+        if (idWs == 0) {
+            for (Map<String, Object> fila : db.listarWS()) {
+                int id = entero(fila.get("wsId"), -1);
+                if (id > 0) objetivos.add(id);
+            }
+        } else {
+            if (!db.existeWS(idWs)) {
+                System.out.println("La WS " + idWs + " no existe en la base de datos.");
+                return false;
+            }
+            objetivos.add(idWs);
+        }
+        if (objetivos.isEmpty()) {
+            System.out.println("No hay estaciones WS registradas para restaurar claves.");
+            return false;
+        }
+
+        boolean alguna = false;
+        for (Integer id : objetivos) {
+            clavesRevocadas.put(id, Boolean.TRUE);
+            db.revocarClaveSimetrica(id);
+            limpiarComandos(id);
+
+            RiegoActivo activo = activosPorWs.get(id);
+            if (activo != null) {
+                finalizarServicio(activo, "CANCELLED",
+                        "Clave simétrica de la WS revocada por WM_Central; estación fuera de servicio.");
+            }
+
+            InstantaneaEstacion ant = ultimosEstados.get(id);
+            if (ant != null) {
+                ultimosEstados.put(id, ant.conEstado("FUERA_SERVICIO"));
+            } else {
+                ultimosEstados.put(id, new InstantaneaEstacion(id, "FUERA_SERVICIO", 0, 0, 0, null, 0,
+                        System.currentTimeMillis()));
+            }
+
+            HiloCentral sesion = sesiones.get(id);
+            String ip = sesion != null ? sesion.direccionRemota() : "admin-central";
+            auditar("ADMIN_CENTRAL", ip, "REVOCACION_CLAVE_WS",
+                    "Claves simétricas restauradas/borradas para WS " + id
+                            + "; estación pasa a FUERA_SERVICIO hasta nueva autenticación.");
+            System.out.println("Clave simétrica de WS " + id
+                    + " borrada. La WS queda FUERA_SERVICIO y deberá reautenticarse.");
+            alguna = true;
+        }
+        return alguna;
+    }
+
+    /**
+     * Permite o deniega el registro de una WS. Además de la lista blanca opcional
+     * WM_WS_ALLOWED_IDS, en Release 2 la WS debe haberse dado de alta en WM_Registry.
      */
     public boolean puedeRegistrar(int id) {
         String obliga = System.getenv("WM_WS_REQUIRE_KNOWN");
@@ -983,35 +1874,61 @@ public final class CentralService implements AutoCloseable {
         comandosPendientes.computeIfAbsent(idWs, k -> new ConcurrentLinkedQueue<>()).offer(comando);
     }
 
-    public boolean registrarEstacion(int id, String ubicacion, double caudalLMin, HiloCentral sesion) {
-        if (id <= 0 || !Double.isFinite(caudalLMin) || caudalLMin < 0 || ubicacion == null || ubicacion.trim().isEmpty()) return false;
-        if (!db.registrarOActualizarWS(id, ubicacion)) return false;
+    /**
+     * Autentica la sesión de una WS previamente registrada en WM_Registry, genera su
+     * clave simétrica AES-256 única y la persiste en SQLite.
+     */
+    public String autenticarEstacion(int id, String ubicacion, double caudalLMin, HiloCentral sesion) {
+        if (id <= 0 || !Double.isFinite(caudalLMin) || caudalLMin < 0 || ubicacion == null || ubicacion.trim().isEmpty()) {
+            return null;
+        }
+        if (!db.estaRegistradaEnRegistry(id)) {
+            return null;
+        }
+        if (!db.registrarOActualizarWS(id, ubicacion)) return null;
+
+        String nuevaClave = WireProtocol.generarClaveSimetrica();
+        if (!db.guardarClaveSimetrica(id, nuevaClave)) return null;
+        clavesRevocadas.remove(id);
+
         limpiarComandos(id);
         HiloCentral anterior = sesiones.put(id, sesion);
         if (anterior != null && anterior != sesion) {
             RiegoActivo interrumpido = activosPorWs.get(id);
             if (interrumpido != null) {
-                finalizarServicio(interrumpido, "FAILED", "La conexión del monitor se ha sustituido durante el servicio; resultado no seguro.");
+                finalizarServicio(interrumpido, "FAILED",
+                        "La conexión del monitor se ha sustituido durante el servicio; resultado no seguro.");
                 publicarParadaSeguridad(id, "STOP_IRRIGATION");
             }
             anterior.cerrarDesdeReemplazo();
         }
-        // No reutilizar el último estado de una conexión anterior: hay que esperar
-        // la primera trama STATUS de esta sesión antes de autorizar nuevos riegos.
         ultimosEstados.remove(id);
         db.actualizarEstadoWS(id, "DESCONECTADA");
-        System.out.println("WS " + id + " conectada desde " + sesion.direccionRemota() + " (" + ubicacion + "); esperando primer estado válido.");
-        return true;
+        System.out.println("WS " + id + " conectada desde " + sesion.direccionRemota()
+                + " (" + ubicacion + "); clave simétrica emitida.");
+
+        // Si había sido puesta fuera de servicio por una revocación anterior, al reautenticarse
+        // y no tener alerta climática activa se le envía ACTIVATE_WS para restaurarla.
+        if (!alertaClimaActivaPorWs.containsKey(id)) {
+            encolarComando(id, "ACTIVATE_WS", "AUTH-RESTORE-" + UUID.randomUUID(), 0, 0);
+        } else {
+            encolarComando(id, "BLOCK_WS", "WEATHER-HOLD-" + UUID.randomUUID(), 0, 0);
+        }
+        return nuevaClave;
     }
 
     public void desregistrarEstacion(int id, HiloCentral sesion) {
         boolean eliminada = sesiones.remove(id, sesion);
-        if (!eliminada) return; // una conexión más nueva ya sustituyó esta sesión
+        if (!eliminada) return;
         limpiarComandos(id);
-        db.actualizarEstadoWS(id, "DESCONECTADA");
+        boolean revocada = Boolean.TRUE.equals(clavesRevocadas.get(id));
+        String nuevoEstado = revocada ? "FUERA_SERVICIO" : "DESCONECTADA";
+        db.actualizarEstadoWS(id, nuevoEstado);
         InstantaneaEstacion anterior = ultimosEstados.get(id);
-        if (anterior != null) ultimosEstados.put(id, anterior.conEstado("DESCONECTADA"));
-        System.err.println("WS " + id + " desconectada; queda marcada DESCONECTADA.");
+        if (anterior != null) ultimosEstados.put(id, anterior.conEstado(nuevoEstado));
+        auditar("WS " + id, sesion.direccionRemota(), "DESCONEXION_WS",
+                "Sesión del monitor cerrada; estación marcada como " + nuevoEstado + ".");
+        System.err.println("WS " + id + " desconectada; queda marcada " + nuevoEstado + ".");
         RiegoActivo activo = activosPorWs.get(id);
         if (activo != null) {
             finalizarServicio(activo, "FAILED", "La estación se ha desconectado durante el servicio.");
@@ -1021,7 +1938,6 @@ public final class CentralService implements AutoCloseable {
 
     public boolean alRecibirEstado(int idWs, String estadoBruto, double caudalLMin, double litros,
                                    long segundos, String idSolicitud, int idOperario, HiloCentral sesion) {
-        // Solo se aceptan estados de la sesión actualmente asociada a esta WS.
         if (sesiones.get(idWs) != sesion || sesion == null || !sesion.sesionAbierta()) {
             System.err.println("Se ignora un estado recibido de una sesión WS antigua o cerrada: " + idWs);
             return false;
@@ -1033,9 +1949,6 @@ public final class CentralService implements AutoCloseable {
             return false;
         }
         InstantaneaEstacion anterior = ultimosEstados.get(idWs);
-        // El agua suministrada es acumulativa y nunca puede disminuir. Un monitor
-        // recién reiniciado aún no conoce el volumen del motor y reporta 0: se conserva
-        // el último valor válido hasta que el motor vuelva a informar.
         double volumen = Math.max(0, litros);
         if (anterior != null && anterior.litros > volumen) volumen = anterior.litros;
         InstantaneaEstacion instantanea = new InstantaneaEstacion(idWs, estado, caudalLMin, volumen,
@@ -1043,6 +1956,13 @@ public final class CentralService implements AutoCloseable {
         ultimosEstados.put(idWs, instantanea);
         db.actualizarEstadoWS(idWs, estado);
         db.actualizarAguaWS(idWs, volumen);
+
+        if (anterior == null || !anterior.estado.equals(estado)) {
+            auditar("WS " + idWs, sesion.direccionRemota(),
+                    "FUGA".equals(estado) ? "INCIDENCIA_FUGA" : "CAMBIO_ESTADO_WS",
+                    "WS " + idWs + " cambia a estado " + estado + " (agua=" + fmt(volumen) + " L).");
+        }
+
         ControlPendiente pendiente = controlesPendientes.get(idWs);
         if (pendiente != null && pendiente.estadoEsperado.equals(estado)) {
             controlesPendientes.remove(idWs, pendiente);
@@ -1053,8 +1973,6 @@ public final class CentralService implements AutoCloseable {
                 idWs, estado, caudalLMin, volumen, segundos);
 
         RiegoActivo activo = activosPorWs.get(idWs);
-        // Recuperación tras reiniciar CENTRAL: si la estación informa el requestId persistido,
-        // reconstruimos el seguimiento, pero nunca reenviamos a ciegas el comando de inicio.
         if (activo == null && instantanea.idSolicitud != null) {
             activo = recuperarActivo(instantanea);
         }
@@ -1062,13 +1980,8 @@ public final class CentralService implements AutoCloseable {
             synchronized (activo) {
                 boolean mismoSolicitud = instantanea.idSolicitud != null
                         && activo.idSolicitud.equals(instantanea.idSolicitud) && activo.idOperario == idOperario;
-                // Red de seguridad: si el motor ya no informa del requestId (porque lo
-                // confirmó antes de que CENTRAL lo viera) pero el servicio había
-                // comenzado y la estación vuelve a estar disponible, ha terminado.
                 boolean finSinSolicitud = instantanea.idSolicitud == null && activo.iniciado;
                 if (!activo.terminal.get() && (mismoSolicitud || finSinSolicitud)) {
-                    // La telemetría se actualiza siempre, también cuando se informa de una
-                    // fuga, para no perder el agua que ya se ha suministrado.
                     activo.ultimoCaudal = caudalLMin;
                     activo.ultimoVolumen = volumen;
                     activo.ultimoTiempo = segundos;
@@ -1078,14 +1991,15 @@ public final class CentralService implements AutoCloseable {
                             activo.iniciadoEnMillis = System.currentTimeMillis() - segundos * 1000L;
                             db.actualizarEstadoSolicitud(activo.idSolicitud, "STARTED", null);
                             publicarEvento(activo, "STARTED", "La WS ha confirmado que el riego está en curso.", false);
+                            auditar("WS " + idWs, sesion.direccionRemota(), "RIEGO_INICIADO",
+                                    "Solicitud " + activo.idSolicitud + " en curso (operario=" + activo.idOperario + ").");
                         }
                         publicarEvento(activo, "PROGRESS", "Riego en curso.", false);
                     } else if (activo.iniciado && "ACTIVADA".equals(estado)) {
                         finalizarServicio(activo, "COMPLETED", "Riego finalizado.");
+                        auditar("WS " + idWs, sesion.direccionRemota(), "RIEGO_COMPLETADO",
+                                "Solicitud " + activo.idSolicitud + " completada con normalidad.");
                     } else if (!activo.iniciado && "ACTIVADA".equals(estado) && segundos > 0) {
-                        // La estación puede completar un riego corto entre dos informes y no llegar
-                        // a publicar un estado REGANDO. Exigimos duración observada > 0 para no
-                        // confundir un ACK de inicio sin ejecutar con una finalización correcta.
                         finalizarServicio(activo, "COMPLETED", "Riego finalizado; la transición intermedia no se observó.");
                     }
                 }
@@ -1106,7 +2020,163 @@ public final class CentralService implements AutoCloseable {
             RiegoActivo enCurso = activosPorWs.get(idWs);
             if (enCurso != null) finalizarServicio(enCurso, "CANCELLED", "La estación ha sido bloqueada.");
         }
+
+        // Si había una alerta climática esperando a que el riego en curso terminase con
+        // normalidad, en cuanto la WS deja de regar se envía BLOCK_WS para pasarla a Out of Service.
+        if (!"REGANDO".equals(estado) && activosPorWs.get(idWs) == null
+                && Boolean.TRUE.equals(bloqueoClimaDiferido.remove(idWs))
+                && alertaClimaActivaPorWs.containsKey(idWs)) {
+            controlesPendientes.put(idWs, new ControlPendiente("BLOCK_WS", "FUERA_SERVICIO"));
+            encolarComando(idWs, "BLOCK_WS", "CLIMA-" + UUID.randomUUID(), 0, 0);
+            auditar("WM_W", "API_Central", "BLOQUEO_CLIMA_POST_RIEGO",
+                    "Riego finalizado con normalidad en WS " + idWs + "; se pasa a FUERA_SERVICIO por alerta climática.");
+        }
         return true;
+    }
+
+    // ------------------------------------------------------------ Clima (WM_W -> API_Central -> Central)
+
+    /**
+     * Procesa una notificación climática (recibida por Kafka o sincronizada desde la
+     * tabla AlertaClima de SQLite escrita por API_Central).
+     *
+     * Según el enunciado:
+     *  - Si hay alerta (< 0 ºC o lluvia): si se está realizando un riego, este finaliza
+     *    con normalidad y posteriormente la WS pasa a "fuera de servicio". Si no está
+     *    regando, pasa de inmediato a "fuera de servicio".
+     *  - Cuando el clima vuelve a ser favorable: se cancela la alerta y la WS se restaura.
+     */
+    public void aplicarAlertaCiudad(String ciudad, boolean alerta, String motivo, double temperatura, boolean lluvia) {
+        if (ciudad == null || ciudad.trim().isEmpty()) return;
+        List<Map<String, Object>> estaciones = db.listarWS();
+        for (Map<String, Object> fila : estaciones) {
+            int idWs = entero(fila.get("wsId"), -1);
+            String ubicacion = texto(fila.get("location"));
+            if (idWs <= 0 || !coincideCiudad(ubicacion, ciudad)) continue;
+
+            boolean teniaAlerta = alertaClimaActivaPorWs.containsKey(idWs);
+            if (alerta) {
+                String descripcionMotivo = describirMotivoClima(motivo, temperatura, lluvia);
+                alertaClimaActivaPorWs.put(idWs, descripcionMotivo);
+                db.actualizarEstadoAlertaClimaWS(idWs, true, descripcionMotivo);
+                if (!teniaAlerta) {
+                    auditar("WM_W", "API_Central", "ALERTA_CLIMATICA_ACTIVA",
+                            "Alerta climática en '" + ciudad + "' afecta a WS " + idWs + " (" + ubicacion + "): " + descripcionMotivo);
+                    HiloCentral sesion = sesiones.get(idWs);
+                    InstantaneaEstacion snap = ultimosEstados.get(idWs);
+                    boolean regando = activosPorWs.containsKey(idWs)
+                            || (snap != null && "REGANDO".equals(snap.estado));
+                    if (regando) {
+                        bloqueoClimaDiferido.put(idWs, Boolean.TRUE);
+                        System.out.println("[CLIMA] Alerta en WS " + idWs + " (" + descripcionMotivo
+                                + "): el riego en curso finalizará con normalidad y después pasará a Out of Service.");
+                    } else if (sesion != null && sesion.sesionAbierta()) {
+                        controlesPendientes.put(idWs, new ControlPendiente("BLOCK_WS", "FUERA_SERVICIO"));
+                        encolarComando(idWs, "BLOCK_WS", "CLIMA-" + UUID.randomUUID(), 0, 0);
+                        System.out.println("[CLIMA] Alerta en WS " + idWs + " (" + descripcionMotivo
+                                + "): orden BLOCK_WS encolada.");
+                    } else {
+                        db.actualizarEstadoWS(idWs, "FUERA_SERVICIO");
+                    }
+                }
+            } else {
+                bloqueoClimaDiferido.remove(idWs);
+                String previo = alertaClimaActivaPorWs.remove(idWs);
+                db.actualizarEstadoAlertaClimaWS(idWs, false, null);
+                if (previo != null) {
+                    auditar("WM_W", "API_Central", "ALERTA_CLIMATICA_CANCELADA",
+                            "Clima favorable en '" + ciudad + "'; se restaura WS " + idWs + " (" + ubicacion + ").");
+                    if (!estaClaveRevocada(idWs)) {
+                        HiloCentral sesion = sesiones.get(idWs);
+                        if (sesion != null && sesion.sesionAbierta()) {
+                            controlesPendientes.put(idWs, new ControlPendiente("ACTIVATE_WS", "ACTIVADA"));
+                            encolarComando(idWs, "ACTIVATE_WS", "CLIMA-RESTORE-" + UUID.randomUUID(), 0, 0);
+                            System.out.println("[CLIMA] Alerta cancelada para WS " + idWs + ": orden ACTIVATE_WS encolada.");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private void sincronizarAlertasClima() {
+        try {
+            List<Map<String, Object>> alertas = db.listarAlertasClima();
+            Set<Integer> wsConAlerta = new HashSet<>();
+            List<Map<String, Object>> estaciones = db.listarWS();
+
+            for (Map<String, Object> filaAlerta : alertas) {
+                String ciudad = texto(filaAlerta.get("ciudad"));
+                boolean activa = Boolean.TRUE.equals(filaAlerta.get("alerta"));
+                String motivo = texto(filaAlerta.get("motivo"));
+                double temp = numero(filaAlerta.get("temperatura"), 0.0);
+                boolean lluvia = Boolean.TRUE.equals(filaAlerta.get("lluvia"));
+                aplicarAlertaCiudad(ciudad, activa, motivo, temp, lluvia);
+                if (activa) {
+                    for (Map<String, Object> ws : estaciones) {
+                        int id = entero(ws.get("wsId"), -1);
+                        if (id > 0 && coincideCiudad(texto(ws.get("location")), ciudad)) {
+                            wsConAlerta.add(id);
+                        }
+                    }
+                }
+            }
+
+            // Si se eliminó una ciudad con alerta, restauramos las WS que ya no estén afectadas.
+            for (Integer idWs : new ArrayList<>(alertaClimaActivaPorWs.keySet())) {
+                if (!wsConAlerta.contains(idWs)) {
+                    alertaClimaActivaPorWs.remove(idWs);
+                    bloqueoClimaDiferido.remove(idWs);
+                    db.actualizarEstadoAlertaClimaWS(idWs, false, null);
+                    if (!estaClaveRevocada(idWs)) {
+                        HiloCentral sesion = sesiones.get(idWs);
+                        if (sesion != null && sesion.sesionAbierta()) {
+                            controlesPendientes.put(idWs, new ControlPendiente("ACTIVATE_WS", "ACTIVADA"));
+                            encolarComando(idWs, "ACTIVATE_WS", "CLIMA-RESTORE-" + UUID.randomUUID(), 0, 0);
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("Error sincronizando alertas climáticas: " + e.getMessage());
+        }
+    }
+
+    private static boolean coincideCiudad(String ubicacionWs, String ciudadAlerta) {
+        if (ubicacionWs == null || ciudadAlerta == null) return false;
+        String u = normalizarTextoCiudad(ubicacionWs);
+        String c = normalizarTextoCiudad(ciudadAlerta);
+        if (u.isEmpty() || c.isEmpty()) return false;
+        if (u.equals(c) || u.contains(c) || c.contains(u)) return true;
+        String baseC = c.split("[,;-]")[0].trim();
+        String baseU = u.split("[,;-]")[0].trim();
+        return (!baseC.isEmpty() && u.contains(baseC)) || (!baseU.isEmpty() && c.contains(baseU));
+    }
+
+    private static String normalizarTextoCiudad(String s) {
+        return s.trim().toLowerCase(Locale.ROOT)
+                .replace('á', 'a').replace('é', 'e').replace('í', 'i')
+                .replace('ó', 'o').replace('ú', 'u');
+    }
+
+    private static String describirMotivoClima(String motivo, double temp, boolean lluvia) {
+        StringBuilder sb = new StringBuilder();
+        if (motivo != null && !motivo.trim().isEmpty() && !"NONE".equalsIgnoreCase(motivo.trim())) {
+            sb.append(motivo.trim());
+        } else if (lluvia && temp < 0) {
+            sb.append("Helada y lluvia");
+        } else if (temp < 0) {
+            sb.append("Temperatura bajo 0 °C");
+        } else if (lluvia) {
+            sb.append("Lluvia detectada");
+        } else {
+            sb.append("Alerta meteorológica");
+        }
+        if (Double.isFinite(temp)) {
+            double celsius = temp > 150.0 ? temp - 273.15 : temp;
+            sb.append(String.format(Locale.ROOT, " (%.1f °C)", celsius));
+        }
+        return sb.toString();
     }
 
     private RiegoActivo recuperarActivo(InstantaneaEstacion instantanea) {
@@ -1122,8 +2192,6 @@ public final class CentralService implements AutoCloseable {
         recuperado.ultimoCaudal = instantanea.caudalLMin;
         recuperado.ultimoVolumen = instantanea.litros;
         recuperado.ultimoTiempo = instantanea.segundos;
-        // Tras una recuperación no se conoce el volumen previo al servicio; se informa
-        // del acumulado disponible en lugar de inventar una cifra.
         recuperado.volumenBase = 0;
         RiegoActivo ganador = activosPorWs.putIfAbsent(idWs, recuperado);
         if (ganador != null) return ganador;
@@ -1166,24 +2234,23 @@ public final class CentralService implements AutoCloseable {
                 p.put(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, "10000");
                 p.put(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, "3000");
                 try (KafkaConsumer<String, String> consumidor = new KafkaConsumer<>(p)) {
-                    consumidor.subscribe(Collections.singletonList(TOPICO_SOLICITUDES));
-                    System.out.println("CENTRAL escuchando solicitudes Kafka en " + TOPICO_SOLICITUDES);
+                    consumidor.subscribe(Arrays.asList(TOPICO_SOLICITUDES, TOPICO_ALERTAS));
+                    System.out.println("CENTRAL escuchando Kafka en " + TOPICO_SOLICITUDES + " y " + TOPICO_ALERTAS);
                     while (ejecutando.get()) {
                         ConsumerRecords<String, String> registros = consumidor.poll(Duration.ofMillis(500));
                         for (ConsumerRecord<String, String> registro : registros) {
-                            final Map<String, Object> solicitud;
+                            final Map<String, Object> mensaje;
                             try {
-                                solicitud = JSON.readValue(registro.value(), TIPO_MAPA);
+                                mensaje = JSON.readValue(registro.value(), TIPO_MAPA);
                             } catch (Exception malFormada) {
-                                // El JSON mal formado no se recuperará reintentándolo; se descarta
-                                // para impedir que una entrada tóxica bloquee la partición.
                                 System.err.println("Mensaje Kafka mal formado (se descarta): " + malFormada.getMessage());
                                 continue;
                             }
-                            // Si manejarSolicitud falla por un error transitorio, dejamos que la excepción
-                            // salga del bucle: no se confirma el lote y se relee desde el último offset
-                            // confirmado. requestId/SQLite evita ejecutar dos veces peticiones repetidas.
-                            manejarSolicitud(solicitud);
+                            if (TOPICO_ALERTAS.equals(registro.topic())) {
+                                manejarMensajeAlertaKafka(mensaje);
+                            } else {
+                                manejarSolicitud(mensaje);
+                            }
                         }
                         if (!registros.isEmpty()) consumidor.commitSync(Duration.ofSeconds(10));
                     }
@@ -1195,6 +2262,16 @@ public final class CentralService implements AutoCloseable {
                 }
             }
         }
+    }
+
+    private void manejarMensajeAlertaKafka(Map<String, Object> msg) {
+        String tipo = texto(msg.get("type"));
+        String ciudad = texto(msg.get("ciudad"));
+        boolean alerta = "ALERTA_CLIMA".equalsIgnoreCase(tipo) || Boolean.TRUE.equals(msg.get("alerta"));
+        String motivo = texto(msg.get("motivo"));
+        double temp = numero(msg.get("temperatura"), 0.0);
+        boolean lluvia = Boolean.TRUE.equals(msg.get("lluvia"));
+        aplicarAlertaCiudad(ciudad, alerta, motivo, temp, lluvia);
     }
 
     private boolean gestionTopicsHabilitada() {
@@ -1210,7 +2287,7 @@ public final class CentralService implements AutoCloseable {
         try (AdminClient admin = AdminClient.create(p)) {
             Set<String> existentes = admin.listTopics().names().get(10, TimeUnit.SECONDS);
             List<NewTopic> faltantes = new ArrayList<>();
-            for (String tema : Arrays.asList(TOPICO_SOLICITUDES, TOPICO_RESPUESTAS, TOPICO_LATIDO)) {
+            for (String tema : Arrays.asList(TOPICO_SOLICITUDES, TOPICO_RESPUESTAS, TOPICO_LATIDO, TOPICO_ALERTAS)) {
                 if (!existentes.contains(tema)) faltantes.add(new NewTopic(tema, 3, (short) 1));
             }
             if (!faltantes.isEmpty()) {
@@ -1231,15 +2308,17 @@ public final class CentralService implements AutoCloseable {
         }
 
         int idOperario = entero(solicitud.get("operatorId"), -1);
+        String ipOperario = texto(solicitud.get("clientIp"));
+        if (ipOperario == null || ipOperario.isEmpty()) ipOperario = "kafka-fo-" + idOperario;
         if (idOperario <= 0) {
-            // No hay un operador válido al que devolver la respuesta. WM_FO ya valida
-            // que el ID sea positivo; este caso indica un productor mal configurado.
             System.err.println("Petición " + idSolicitud + " ignorada: operatorId inválido.");
             return;
         }
 
         if ("LIST_AVAILABLE_WS".equals(tipo)) {
             if (!db.existeOperario(idOperario)) {
+                auditar("FO " + idOperario, ipOperario, "CONSULTA_WS_DENEGADA",
+                        "Operario " + idOperario + " no registrado en CENTRAL.");
                 publicarEventoGenerico(idSolicitud, idOperario, -1, "REJECTED",
                         "El operario no está registrado en CENTRAL.");
                 return;
@@ -1254,9 +2333,6 @@ public final class CentralService implements AutoCloseable {
             return;
         }
 
-        // Consulta del estado de una solicitud previa (recuperación de WM_FO tras
-        // cerrarse durante un servicio). Devuelve el evento terminal si ya existe o el
-        // estado actual en caso contrario, siempre que pertenezca al operario.
         if ("CONSULTAR_ESTADO".equals(tipo)) {
             if (!db.existeOperario(idOperario)) {
                 publicarEventoGenerico(idSolicitud, idOperario, -1, "REJECTED",
@@ -1308,9 +2384,6 @@ public final class CentralService implements AutoCloseable {
             return;
         }
 
-        // Persistimos la petición antes de validarla por completo: si el operario no
-        // existe o la WS no está disponible, el rechazo también queda registrado y
-        // puede notificarse después de una caída temporal de Kafka.
         boolean nueva = db.guardarSolicitudSiNueva(idSolicitud, idOperario, idWs, duracion);
         if (!nueva) {
             Map<String, Object> anterior = db.obtenerSolicitud(idSolicitud);
@@ -1355,32 +2428,50 @@ public final class CentralService implements AutoCloseable {
                 }
             }
 
-            // No se reenvía una orden si el estado no puede recuperarse; el reconciliador
-            // cerrará como FAILED una solicitud abandonada después del periodo de gracia.
             publicarEventoGenerico(idSolicitud, idOperario, idWs, "RECEIVED",
                     "Solicitud duplicada; CENTRAL está recuperando el estado y no repetirá el riego.");
             return;
         }
 
         if (!marcaTiempoFresca(solicitud.get("createdAt"))) {
+            auditar("FO " + idOperario, ipOperario, "RIEGO_RECHAZADO",
+                    "Solicitud " + idSolicitud + " rechazada por timestamp antiguo o inválido.");
             rechazar(idSolicitud, idOperario, idWs,
                     "La solicitud es demasiado antigua o no contiene una fecha createdAt válida; no se iniciará un riego atrasado.");
             return;
         }
 
         if (!db.existeOperario(idOperario)) {
+            auditar("FO " + idOperario, ipOperario, "RIEGO_RECHAZADO",
+                    "Operario " + idOperario + " no registrado en CENTRAL.");
             rechazar(idSolicitud, idOperario, idWs,
                     "El operario no está registrado en CENTRAL.");
             return;
         }
 
-        publicarEventoGenerico(idSolicitud, idOperario, idWs, "RECEIVED", "Solicitud recibida por CENTRAL.");
-        db.actualizarEstadoSolicitud(idSolicitud, "CHECKING", null);
-        publicarEventoGenerico(idSolicitud, idOperario, idWs, "CHECKING",
-                "Comprobando operario, estación y disponibilidad.");
+        publishGenericAndCheck(idSolicitud, idOperario, idWs);
 
-        if (!db.existeWS(idWs)) {
-            rechazar(idSolicitud, idOperario, idWs, "La WS no está registrada.");
+        if (!db.existeWS(idWs) || !db.estaRegistradaEnRegistry(idWs)) {
+            auditar("FO " + idOperario, ipOperario, "RIEGO_RECHAZADO",
+                    "WS " + idWs + " no está dada de alta en WM_Registry.");
+            rechazar(idSolicitud, idOperario, idWs, "La WS no está dada de alta en WM_Registry.");
+            return;
+        }
+
+        if (estaClaveRevocada(idWs)) {
+            auditar("FO " + idOperario, ipOperario, "RIEGO_RECHAZADO",
+                    "WS " + idWs + " tiene la clave simétrica revocada (requiere reautenticación).");
+            rechazar(idSolicitud, idOperario, idWs,
+                    "La WS tiene su clave simétrica revocada y está fuera de servicio hasta reautenticarse.");
+            return;
+        }
+
+        String motivoClima = alertaClimaActivaPorWs.get(idWs);
+        if (motivoClima != null) {
+            auditar("FO " + idOperario, ipOperario, "RIEGO_RECHAZADO_CLIMA",
+                    "WS " + idWs + " con alerta climática activa (" + motivoClima + ").");
+            rechazar(idSolicitud, idOperario, idWs,
+                    "Riego suspendido por alerta climática de WM_W: " + motivoClima);
             return;
         }
 
@@ -1395,11 +2486,15 @@ public final class CentralService implements AutoCloseable {
             return;
         }
         if (sesion == null || !sesion.sesionAbierta() || !estadoReciente(idWs) || estadoActual == null) {
+            auditar("FO " + idOperario, ipOperario, "RIEGO_RECHAZADO",
+                    "WS " + idWs + " desconectada al solicitar riego " + idSolicitud + ".");
             rechazar(idSolicitud, idOperario, idWs,
                     "La WS está desconectada o no responde a las comprobaciones periódicas.");
             return;
         }
         if (!"ACTIVADA".equalsIgnoreCase(estado) || !"ACTIVADA".equals(estadoActual.estado)) {
+            auditar("FO " + idOperario, ipOperario, "RIEGO_RECHAZADO",
+                    "WS " + idWs + " no disponible (estado=" + estado + ").");
             rechazar(idSolicitud, idOperario, idWs,
                     "La WS no está disponible. Estado actual: " + estado);
             return;
@@ -1419,7 +2514,16 @@ public final class CentralService implements AutoCloseable {
         encolarComando(idWs, "START_IRRIGATION", idSolicitud, idOperario, duracion);
         activo.comandoEnviado = true;
         activo.comandoEnviadoEnMillis = System.currentTimeMillis();
+        auditar("FO " + idOperario, ipOperario, "RIEGO_AUTORIZADO",
+                "Solicitud " + idSolicitud + " autorizada para WS " + idWs + " (" + duracion + " s).");
         System.out.println("Orden de riego encolada para la WS " + idWs + ": requestId=" + idSolicitud);
+    }
+
+    private void publishGenericAndCheck(String idSolicitud, int idOperario, int idWs) {
+        publicarEventoGenerico(idSolicitud, idOperario, idWs, "RECEIVED", "Solicitud recibida por CENTRAL.");
+        db.actualizarEstadoSolicitud(idSolicitud, "CHECKING", null);
+        publicarEventoGenerico(idSolicitud, idOperario, idWs, "CHECKING",
+                "Comprobando operario, estación, credenciales y disponibilidad.");
     }
 
     private void rechazar(String idSolicitud, int idOperario, int idWs, String mensaje) {
@@ -1428,19 +2532,15 @@ public final class CentralService implements AutoCloseable {
     }
 
     private void publicarEventoGenerico(String idSolicitud, int idOperario, int idWs, String estado, String mensaje) {
-        // Para rechazos previos a crear el registro (p. ej. argumentos inválidos o consultas
-        // de listado) no se sobrescribe una posible solicitud ya persistida con el mismo ID.
         Map<String, Object> evento = crearEvento(idSolicitud, idOperario, idWs, estado, mensaje, 0, 0, 0);
         publicarAsincrono(TOPICO_RESPUESTAS, Integer.toString(idOperario), evento);
     }
 
     private void publicarEvento(RiegoActivo activo, String estado, String mensaje, boolean terminal) {
         synchronized (activo) {
-            // Una telemetría tardía no debe sobrescribir el estado persistido después del terminal.
             if (!terminal && activo.terminal.get()) return;
             Map<String, Object> evento = crearEvento(activo.idSolicitud, activo.idOperario, activo.idWs,
                     estado, mensaje, activo.ultimoCaudal, activo.ultimoVolumen, activo.ultimoTiempo);
-            // La telemetría acumula litros desde el inicio de ESTE riego, no desde el arranque de la WS.
             evento.put("serviceVolumeLitres", Math.max(0.0, activo.ultimoVolumen - activo.volumenBase));
             if (terminal) enviarTerminal(evento);
             else {
@@ -1498,11 +2598,6 @@ public final class CentralService implements AutoCloseable {
         }
     }
 
-    private boolean publicar(String tema, String clave, Map<String, Object> mensaje) {
-        try { return publicarDirecto(tema, clave, JSON.writeValueAsString(mensaje)); }
-        catch (Exception e) { System.err.println("No se pudo serializar mensaje Kafka: " + e.getMessage()); return false; }
-    }
-
     private boolean publicarDirecto(String tema, String clave, String textoJson) {
         try {
             productor.send(new ProducerRecord<>(tema, clave, textoJson)).get(35, TimeUnit.SECONDS);
@@ -1518,7 +2613,6 @@ public final class CentralService implements AutoCloseable {
             if (!activo.terminal.compareAndSet(false, true)) return;
             activosPorWs.remove(activo.idWs, activo);
             activosPorSolicitud.remove(activo.idSolicitud, activo);
-            // publicarEvento usa el mismo monitor: el bloque es reentrante en Java.
             publicarEvento(activo, estado, mensaje, true);
             System.out.println("Servicio " + activo.idSolicitud + " finalizado con estado " + estado + ".");
         }
@@ -1576,8 +2670,6 @@ public final class CentralService implements AutoCloseable {
                     if (marca == null || marca.isEmpty()) marca = texto(fila.get("createdAt"));
                     actualizadoEn = Instant.parse(marca).toEpochMilli();
                 } catch (Exception ignorada) { }
-                // Margen amplio para que una WS que sigue regando tras reiniciar CENTRAL
-                // pueda reconectarse y recuperar el seguimiento sin marcarse como fallida.
                 if (actualizadoEn > 0 && ahora - actualizadoEn < 60_000) continue;
                 int idOperario = entero(fila.get("operatorId"), -1);
                 Map<String, Object> evento = crearEvento(idSolicitud, idOperario, idWs, "FAILED",
@@ -1629,10 +2721,11 @@ public final class CentralService implements AutoCloseable {
         Map<String, Object> ws = db.obtenerWS(idWs);
         HiloCentral sesion = sesiones.get(idWs);
         InstantaneaEstacion instantanea = ultimosEstados.get(idWs);
-        if (controlesPendientes.containsKey(idWs) || ws == null || !"ACTIVADA".equalsIgnoreCase(texto(ws.get("state"))) ||
+        if (estaClaveRevocada(idWs) || alertaClimaActivaPorWs.containsKey(idWs) ||
+                controlesPendientes.containsKey(idWs) || ws == null || !"ACTIVADA".equalsIgnoreCase(texto(ws.get("state"))) ||
                 sesion == null || !sesion.sesionAbierta() || !estadoReciente(idWs) ||
                 instantanea == null || !"ACTIVADA".equals(instantanea.estado)) {
-            System.out.println("WS " + idWs + ": omitida; no existe, no está conectada o no está ACTIVADA.");
+            System.out.println("WS " + idWs + ": omitida; no existe, no está conectada, tiene alerta/clave revocada o no está ACTIVADA.");
             return false;
         }
 
@@ -1654,6 +2747,8 @@ public final class CentralService implements AutoCloseable {
         encolarComando(idWs, "START_IRRIGATION", activo.idSolicitud, 0, duracionSegundos);
         activo.comandoEnviado = true;
         activo.comandoEnviadoEnMillis = System.currentTimeMillis();
+        auditar("ADMIN_CENTRAL", "consola/gui", "RIEGO_ADMINISTRATIVO",
+                "Riego administrativo encolado para WS " + idWs + " (" + duracionSegundos + " s).");
         System.out.println("Riego administrativo encolado para WS " + idWs + ".");
         return true;
     }
@@ -1691,6 +2786,8 @@ public final class CentralService implements AutoCloseable {
             if (pendiente != null) controlesPendientes.put(id, pendiente);
 
             encolarComando(id, tipo, "CENTRAL-" + UUID.randomUUID(), 0, 0);
+            auditar("ADMIN_CENTRAL", "consola/gui", "ORDEN_" + tipo,
+                    "Orden administrativa " + tipo + " enviada a WS " + id + ".");
             System.out.println(tipo + " encolada para WS " + id
                     + "; la WS no se considera en el nuevo estado hasta recibir confirmación.");
         }
@@ -1706,14 +2803,12 @@ public final class CentralService implements AutoCloseable {
             latido.put("createdAt", Instant.now().toString());
             productor.send(new ProducerRecord<>(TOPICO_LATIDO, "central", JSON.writeValueAsString(latido)));
         } catch (Exception e) {
-            // Kafka puede estar temporalmente caído; el latido se reintenta en el
-            // siguiente ciclo y no debe afectar al servicio de sockets de CENTRAL.
+            // Kafka puede estar temporalmente caído; el latido se reintenta en el siguiente ciclo.
         }
     }
 
     // ------------------------------------------------------------ Panel / consola
 
-    /** Refresca el panel sólo cuando cambia algo relevante (evita ruido en la terminal). */
     public void panelSiCambia() { mostrarPanel(false); }
 
     public void mostrarPanel(boolean forzar) {
@@ -1721,7 +2816,7 @@ public final class CentralService implements AutoCloseable {
         StringBuilder firma = new StringBuilder();
         StringBuilder texto = new StringBuilder();
         texto.append("\n================= PANEL WM_CENTRAL (").append(hora()).append(") =================\n");
-        texto.append(String.format("%-4s %-24s %-32s %-14s %s%n",
+        texto.append(String.format("%-4s %-22s %-32s %-12s %s%n",
                 "ID", "UBICACIÓN", "ESTADO", "AGUA TOTAL", "DETALLE"));
         texto.append("--------------------------------------------------------------------------------\n");
         if (estaciones.isEmpty()) texto.append("No hay estaciones WS registradas.\n");
@@ -1732,12 +2827,15 @@ public final class CentralService implements AutoCloseable {
             HiloCentral sesion = sesiones.get(id);
             InstantaneaEstacion instantanea = ultimosEstados.get(id);
             boolean enLinea = sesion != null && sesion.sesionAbierta() && estadoReciente(id) && instantanea != null;
-            String estado = enLinea ? instantanea.estado : "DESCONECTADA";
+            boolean revocada = Boolean.TRUE.equals(fila.get("claveRevocada")) || Boolean.TRUE.equals(clavesRevocadas.get(id));
+            String estado = enLinea ? instantanea.estado : (revocada ? "FUERA_SERVICIO" : "DESCONECTADA");
             double aguaDb = numero(fila.get("volumeLitres"), 0);
             double agua = enLinea ? Math.max(instantanea.litros, aguaDb) : aguaDb;
+            boolean reg = Boolean.TRUE.equals(fila.get("registrada"));
+            String alertaClima = alertaClimaActivaPorWs.get(id);
 
-            String detalle = "";
-            if ("REGANDO".equals(estado)) {
+            String detalle;
+            if ("REGANDO".equals(estado) && instantanea != null) {
                 RiegoActivo activo = activosPorWs.get(id);
                 double servicio = activo != null ? Math.max(0, instantanea.litros - activo.volumenBase)
                         : instantanea.litros;
@@ -1746,15 +2844,21 @@ public final class CentralService implements AutoCloseable {
             } else if ("FUGA".equals(estado)) {
                 detalle = "Fuga/avería detectada; riego detenido";
             } else if ("FUERA_SERVICIO".equals(estado)) {
-                detalle = "Out of Service";
+                if (revocada) detalle = "Out of Service (clave revocada; requiere reautenticación)";
+                else if (alertaClima != null) detalle = "Out of Service (Clima: " + alertaClima + ")";
+                else detalle = "Out of Service";
             } else if ("DESCONECTADA".equals(estado)) {
-                detalle = "Sin conexión con el monitor";
+                detalle = reg ? "Sin conexión con el monitor (registrada en Registry)"
+                        : "Sin conexión (NO registrada en Registry)";
+            } else {
+                detalle = "AES-256-GCM activo" + (alertaClima != null ? " | Clima: " + alertaClima : "");
             }
 
-            texto.append(String.format("%-4d %-24s %s %-14s %s%n",
-                    id, acotar(String.valueOf(fila.get("location")), 24),
+            texto.append(String.format("%-4d %-22s %s %-12s %s%n",
+                    id, acotar(String.valueOf(fila.get("location")), 22),
                     estadoColoreado(estado), fmt(agua) + " L", detalle));
-            firma.append(id).append('|').append(estado).append('|')
+            firma.append(id).append('|').append(estado).append('|').append(revocada).append('|')
+                    .append(alertaClima == null ? "" : alertaClima).append('|')
                     .append(Math.round(agua * 10)).append('|')
                     .append(enLinea ? Math.round(instantanea.caudalLMin * 10) : 0).append('|')
                     .append(enLinea ? instantanea.idOperario : -1).append(';');
@@ -1808,11 +2912,6 @@ public final class CentralService implements AutoCloseable {
 
     public List<Map<String, Object>> listarWS() { return db.listarWS(); }
 
-    /**
-     * Vista de solo lectura para la interfaz gráfica: reúne la información de SQLite y
-     * del último estado recibido de cada monitor. El estado efectivo de una estación
-     * sin sesión válida es siempre DESCONECTADA.
-     */
     public List<VistaEstacion> vistaEstaciones() {
         List<Map<String, Object>> estaciones = db.listarWS();
         List<VistaEstacion> vista = new ArrayList<>();
@@ -1823,8 +2922,14 @@ public final class CentralService implements AutoCloseable {
             HiloCentral sesion = sesiones.get(id);
             InstantaneaEstacion instantanea = ultimosEstados.get(id);
             boolean enLinea = sesion != null && sesion.sesionAbierta() && estadoReciente(id) && instantanea != null;
+            boolean revocada = Boolean.TRUE.equals(fila.get("claveRevocada")) || Boolean.TRUE.equals(clavesRevocadas.get(id));
+            boolean registrada = Boolean.TRUE.equals(fila.get("registrada"));
+            String alertaClima = alertaClimaActivaPorWs.get(id);
+            if (alertaClima == null && Boolean.TRUE.equals(fila.get("alertaClima"))) {
+                alertaClima = texto(fila.get("motivoClima"));
+            }
 
-            String estado = enLinea ? instantanea.estado : "DESCONECTADA";
+            String estado = enLinea ? instantanea.estado : (revocada ? "FUERA_SERVICIO" : "DESCONECTADA");
             double aguaDb = numero(fila.get("volumeLitres"), 0);
             double agua = enLinea ? Math.max(instantanea.litros, aguaDb) : aguaDb;
             double caudal = enLinea ? instantanea.caudalLMin : 0;
@@ -1839,7 +2944,8 @@ public final class CentralService implements AutoCloseable {
             ControlPendiente pendiente = controlesPendientes.get(id);
             vista.add(new VistaEstacion(id, String.valueOf(fila.get("location")), estado, enLinea,
                     agua, caudal, servicio, segundos, idOperario, idSolicitud,
-                    pendiente == null ? null : pendiente.tipoComando));
+                    pendiente == null ? null : pendiente.tipoComando,
+                    registrada, revocada, alertaClima));
         }
         return vista;
     }
@@ -1856,13 +2962,24 @@ public final class CentralService implements AutoCloseable {
             HiloCentral sesion = sesiones.get(id);
             InstantaneaEstacion instantanea = ultimosEstados.get(id);
             return sesion == null || !sesion.sesionAbierta() || !estadoReciente(id) ||
-                    instantanea == null || !"ACTIVADA".equals(instantanea.estado) || activosPorWs.containsKey(id) || controlesPendientes.containsKey(id);
+                    estaClaveRevocada(id) || alertaClimaActivaPorWs.containsKey(id) ||
+                    instantanea == null || !"ACTIVADA".equals(instantanea.estado) ||
+                    activosPorWs.containsKey(id) || controlesPendientes.containsKey(id);
         });
         return disponibles;
     }
 
     public List<Map<String, Object>> listarOperarios() { return db.listarOperarios(); }
-    public boolean registrarOperario(int id, String nombre) { return db.registrarOperario(id, nombre); }
+
+    public boolean registrarOperario(int id, String nombre) {
+        boolean ok = db.registrarOperario(id, nombre);
+        if (ok) {
+            auditar("ADMIN_CENTRAL", "consola/gui", "ALTA_OPERARIO",
+                    "Operario " + id + " (" + nombre + ") registrado.");
+        }
+        return ok;
+    }
+
     public boolean buscarOperario(int id) { return db.buscarOperario(id); }
     public boolean estaEjecutando() { return ejecutando.get(); }
 
@@ -1894,10 +3011,6 @@ public final class CentralService implements AutoCloseable {
         if (x instanceof Number) return ((Number) x).intValue();
         try { return Integer.parseInt(String.valueOf(x)); } catch (Exception e) { return porDefecto; }
     }
-    private static double decimal(String x, double porDefecto) {
-        try { double d = Double.parseDouble(x); return Double.isFinite(d) ? d : porDefecto; } catch (Exception e) { return porDefecto; }
-    }
-    private static long enteroLargo(String x, long porDefecto) { try { return Long.parseLong(x); } catch (Exception e) { return porDefecto; } }
     private static Throwable causaRaiz(Throwable e) { Throwable c = e; while (c.getCause() != null && c.getCause() != c) c = c.getCause(); return c; }
     private static void dormir(long ms) { try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }
 
@@ -1906,7 +3019,6 @@ public final class CentralService implements AutoCloseable {
         try {
             long marca = Instant.parse(String.valueOf(valor)).toEpochMilli();
             long ahora = System.currentTimeMillis();
-            // Se admiten 5 minutos de antigüedad y hasta 15 minutos de desviación futura.
             return marca >= ahora - TimeUnit.MINUTES.toMillis(5)
                     && marca <= ahora + TimeUnit.MINUTES.toMillis(15);
         } catch (Exception e) {
@@ -1931,8 +3043,6 @@ public final class CentralService implements AutoCloseable {
         volatile boolean iniciado; volatile long iniciadoEnMillis;
         volatile boolean comandoEnviado; volatile long comandoEnviadoEnMillis;
         volatile double ultimoCaudal; volatile double ultimoVolumen; volatile long ultimoTiempo;
-        // Volumen total de la estación en el momento de autorizar el riego: permite
-        // informar al operario del consumo exacto de SU servicio.
         volatile double volumenBase;
         RiegoActivo(String idSolicitud, int idOperario, int idWs, int duracionSegundos) {
             this.idSolicitud = idSolicitud; this.idOperario = idOperario; this.idWs = idWs;
@@ -1954,10 +3064,14 @@ public final class CentralService implements AutoCloseable {
         public final int idOperario;
         public final String idSolicitud;
         public final String controlPendiente;
+        public final boolean registrada;
+        public final boolean claveRevocada;
+        public final String alertaClima;
 
         VistaEstacion(int idWs, String ubicacion, String estado, boolean enLinea,
                       double litros, double caudalLMin, double litrosServicio,
-                      long segundos, int idOperario, String idSolicitud, String controlPendiente) {
+                      long segundos, int idOperario, String idSolicitud, String controlPendiente,
+                      boolean registrada, boolean claveRevocada, String alertaClima) {
             this.idWs = idWs;
             this.ubicacion = ubicacion;
             this.estado = estado;
@@ -1969,6 +3083,9 @@ public final class CentralService implements AutoCloseable {
             this.idOperario = idOperario;
             this.idSolicitud = idSolicitud;
             this.controlPendiente = controlPendiente;
+            this.registrada = registrada;
+            this.claveRevocada = claveRevocada;
+            this.alertaClima = alertaClima;
         }
     }
 
@@ -1981,9 +3098,7 @@ public final class CentralService implements AutoCloseable {
         InstantaneaEstacion conEstado(String e) { return new InstantaneaEstacion(idWs, e, caudalLMin, litros, segundos, idSolicitud, idOperario, System.currentTimeMillis()); }
     }
 }
-
 ```
-
 
 ## WM_Central/src/HiloCentral.java
 
@@ -2001,13 +3116,26 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
-/** Atiende una conexión persistente de monitor WS. Un hilo por estación conectada. */
+/**
+ * Atiende una conexión persistente de monitor WS. Un hilo por estación conectada.
+ *
+ * Release 2:
+ *  - Verifica durante el saludo HELLO que la WS esté dada de alta en WM_Registry y que
+ *    su credencial sea válida (el payload de identificación viaja cifrado con la clave
+ *    derivada del hash SHA-256 de la credencial, sin exponer datos en claro).
+ *  - Si la autenticación tiene éxito, WM_Central genera una clave simétrica AES-256
+ *    ÚNICA para esa WS, la devuelve cifrada en HELLO_OK y a partir de ese instante
+ *    todas las tramas STATUS y ACK#STATUS#OK#CMD#... se cifran con AES-256-GCM.
+ *  - Si WM_Central revoca/restaura la clave de la WS, responde KEY_REVOKED y cierra
+ *    la sesión hasta que el monitor realice una nueva autenticación.
+ */
 public final class HiloCentral extends Thread {
     private final Socket socket;
     private final CentralService central;
     private volatile int idWs = -1;
     private volatile boolean registrada;
     private volatile boolean cerrada;
+    private volatile String claveSimetrica;
     private InputStream entrada;
     private OutputStream salida;
 
@@ -2039,18 +3167,54 @@ public final class HiloCentral extends Thread {
             enviarRespuestaYEsperarAck(respuestaSaludo);
             if (!registrada) throw new IOException("La WS no pudo registrarse/autenticarse: " + respuestaSaludo);
 
-            System.out.println("WS " + idWs + " autenticada; sesión persistente establecida.");
+            System.out.println("WS " + idWs + " autenticada con cifrado simétrico AES-256-GCM; sesión establecida.");
             while (!cerrada && !socket.isClosed()) {
-                String mensaje = recibirTramaCliente();
-                if (mensaje == null) break; // EOT del monitor
+                String tramaCliente = recibirTramaCliente();
+                if (tramaCliente == null) break; // EOT del monitor
+
+                // Si la clave ha sido revocada desde WM_Central ("Restaurar claves"),
+                // se notifica al monitor y se cierra la sesión.
+                if (central.estaClaveRevocada(idWs) || claveSimetrica == null) {
+                    String aviso = "ACK#STATUS#KO#KEY_REVOKED";
+                    try {
+                        enviarRespuestaYEsperarAck(claveSimetrica != null
+                                ? WireProtocol.cifrar(aviso, claveSimetrica) : aviso);
+                    } catch (Exception ignorada) { }
+                    cerrarDesdeReemplazo();
+                    break;
+                }
+
+                String mensaje;
+                if (WireProtocol.esTramaCifrada(tramaCliente)) {
+                    try {
+                        mensaje = WireProtocol.descifrar(tramaCliente, claveSimetrica);
+                    } catch (IOException e) {
+                        central.auditar("WS " + idWs, direccionRemota(), "ERROR_CIFRADO_WS",
+                                "No se pudo descifrar trama de WS " + idWs + ": " + e.getMessage());
+                        enviarRespuestaYEsperarAck(WireProtocol.cifrar("ACK#STATUS#KO#KEY_INVALID", claveSimetrica));
+                        break;
+                    }
+                } else {
+                    central.auditar("WS " + idWs, direccionRemota(), "TRAMA_SIN_CIFRAR_RECHAZADA",
+                            "Se rechazó una trama en claro de WS " + idWs + " (se exige cifrado simétrico).");
+                    enviarRespuestaYEsperarAck(WireProtocol.cifrar("ACK#STATUS#KO#ENCRYPTION_REQUIRED", claveSimetrica));
+                    continue;
+                }
+
                 String respuesta = procesarMensaje(mensaje);
+                if (central.estaClaveRevocada(idWs)) {
+                    String aviso = WireProtocol.cifrar("ACK#STATUS#KO#KEY_REVOKED", claveSimetrica);
+                    enviarRespuestaYEsperarAck(aviso);
+                    cerrarDesdeReemplazo();
+                    break;
+                }
+
                 List<String> comandos = central.tomarComandos(idWs);
                 String respuestaFinal = adjuntarComandos(respuesta, comandos);
+                String respuestaCifrada = WireProtocol.cifrar(respuestaFinal, claveSimetrica);
                 try {
-                    enviarRespuestaYEsperarAck(respuestaFinal);
+                    enviarRespuestaYEsperarAck(respuestaCifrada);
                 } catch (IOException e) {
-                    // Las órdenes no llegaron a confirmarse: se reencolan para la
-                    // siguiente sesión en lugar de perderse.
                     central.reencolarComandos(idWs, comandos);
                     throw e;
                 }
@@ -2113,27 +3277,110 @@ public final class HiloCentral extends Thread {
         return sb.toString();
     }
 
+    /**
+     * Formatos admitidos para HELLO en Release 2:
+     *  1) Cifrado extremo a extremo con la credencial del Registry (recomendado):
+     *     HELLO#<idWs>#ENC#<iv>#<ciphertext>
+     *     donde el texto plano descifrado con claveDesdeHexSha256(credencial_hash) es:
+     *     AUTH#<idWs>#<ubicacion_codificada>#<caudal>
+     *  2) Con credencial explícita:
+     *     HELLO#<idWs>#<ubicacion_codificada>#<caudal>#<credencial>
+     */
     private String procesarSaludo(String mensaje) {
         String[] h = mensaje.split("#", -1);
-        if (h.length != 4 || !"HELLO".equals(h[0])) {
-            return "HELLO_OK#KO#Se esperaba HELLO#id#ubicacion_codificada#caudal";
+        if (h.length < 3 || !"HELLO".equals(h[0])) {
+            central.auditar("WS ?", direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "Saludo HELLO mal formado desde " + direccionRemota());
+            return "HELLO_OK#KO#Formato HELLO inválido";
         }
         idWs = entero(h[1], -1);
-        String ubicacion;
-        try { ubicacion = URLDecoder.decode(h[2], StandardCharsets.UTF_8.name()); }
-        catch (Exception e) { ubicacion = h[2]; }
-        double caudalNominal = decimal(h[3], -1);
-        if (idWs <= 0 || ubicacion.trim().isEmpty() || caudalNominal <= 0) {
-            return "HELLO_OK#KO#ID, ubicación o caudal inválidos";
+        if (idWs <= 0) {
+            central.auditar("WS ?", direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "ID de WS inválido en HELLO desde " + direccionRemota());
+            return "HELLO_OK#KO#ID de WS inválido";
         }
+
         if (!central.puedeRegistrar(idWs)) {
-            return "HELLO_OK#KO#WS no registrada en CENTRAL";
+            central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "WS " + idWs + " no permitida por lista blanca WM_WS_ALLOWED_IDS.");
+            return "HELLO_OK#KO#WS no autorizada en CENTRAL";
         }
-        if (!central.registrarEstacion(idWs, ubicacion, caudalNominal, this)) {
+
+        String credencialHash = central.obtenerCredencialHashRegistry(idWs);
+        if (credencialHash == null) {
+            central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "Denegada: la WS " + idWs + " no se ha dado de alta previamente en WM_Registry.");
+            return "HELLO_OK#KO#WS_NO_REGISTRADA_EN_REGISTRY";
+        }
+
+        if (central.credencialCaducadaRegistry(idWs)) {
+            central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "Denegada: la credencial de WM_Registry de la WS " + idWs + " ha caducado.");
+            return "HELLO_OK#KO#TOKEN_CADUCADO";
+        }
+
+        String claveCredencial;
+        try {
+            claveCredencial = WireProtocol.claveDesdeHexSha256(credencialHash);
+        } catch (IOException e) {
+            central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "Hash de credencial corrupto en BD para WS " + idWs);
+            return "HELLO_OK#KO#ERROR_CREDENCIAL_BD";
+        }
+
+        String ubicacion;
+        double caudalNominal;
+
+        if (h.length == 5 && "ENC".equals(h[2])) {
+            String tramaCifrada = "ENC#" + h[3] + "#" + h[4];
+            String plano;
+            try {
+                plano = WireProtocol.descifrar(tramaCifrada, claveCredencial);
+            } catch (IOException e) {
+                central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                        "Credencial inválida al descifrar saludo HELLO de WS " + idWs);
+                return "HELLO_OK#KO#CREDENCIAL_INVALIDA";
+            }
+            String[] p = plano.split("#", -1);
+            if (p.length < 4 || !"AUTH".equals(p[0]) || entero(p[1], -1) != idWs) {
+                central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                        "Payload AUTH interno no coincide con WS " + idWs);
+                return "HELLO_OK#KO#PAYLOAD_AUTH_INVALIDO";
+            }
+            try { ubicacion = URLDecoder.decode(p[2], StandardCharsets.UTF_8.name()); }
+            catch (Exception e) { ubicacion = p[2]; }
+            caudalNominal = decimal(p[3], -1);
+        } else {
+            central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "Saludo HELLO sin credenciales de WM_Registry para WS " + idWs);
+            return "HELLO_OK#KO#WS_NO_AUTENTICADA_REQUIERE_REGISTRY";
+        }
+
+        if (ubicacion == null || ubicacion.trim().isEmpty() || caudalNominal <= 0) {
+            central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "Ubicación o caudal inválidos en HELLO de WS " + idWs);
+            return "HELLO_OK#KO#Ubicación o caudal inválidos";
+        }
+
+        String nuevaClaveSimetrica = central.autenticarEstacion(idWs, ubicacion.trim(), caudalNominal, this);
+        if (nuevaClaveSimetrica == null) {
+            central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
+                    "No se pudo registrar la sesión de WS " + idWs + " en SQLite.");
             return "HELLO_OK#KO#No se pudo registrar la estación en SQLite";
         }
-        registrada = true;
-        return "HELLO_OK#OK#WS_" + idWs + "_REGISTRADA";
+
+        String claveCifrada;
+        try {
+            claveCifrada = WireProtocol.cifrar(nuevaClaveSimetrica, claveCredencial);
+        } catch (IOException e) {
+            return "HELLO_OK#KO#Error cifrando clave simétrica";
+        }
+
+        this.claveSimetrica = nuevaClaveSimetrica;
+        this.registrada = true;
+        central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_EXITOSA",
+                "WS " + idWs + " (" + ubicacion.trim() + ") autenticada; clave simétrica única AES-256 entregada.");
+        return "HELLO_OK#OK#WS_" + idWs + "_REGISTRADA#" + claveCifrada;
     }
 
     private String procesarMensaje(String mensaje) {
@@ -2154,7 +3401,14 @@ public final class HiloCentral extends Thread {
     }
 
     public boolean sesionAbierta() { return !cerrada && socket.isConnected() && !socket.isClosed(); }
-    public String direccionRemota() { SocketAddress direccion = socket.getRemoteSocketAddress(); return String.valueOf(direccion); }
+
+    public String direccionRemota() {
+        if (socket.getInetAddress() != null) {
+            return socket.getInetAddress().getHostAddress() + ":" + socket.getPort();
+        }
+        SocketAddress direccion = socket.getRemoteSocketAddress();
+        return String.valueOf(direccion);
+    }
 
     public void cerrarDesdeReemplazo() {
         cerrada = true;
@@ -2177,9 +3431,7 @@ public final class HiloCentral extends Thread {
         catch (Exception e) { return porDefecto; }
     }
 }
-
 ```
-
 
 ## WM_Central/src/ServidorCentral.java
 
@@ -2197,7 +3449,7 @@ import java.util.Scanner;
 import javax.swing.SwingUtilities;
 
 /**
- * Punto de entrada de WM_Central.
+ * Punto de entrada de WM_Central (Release 2).
  *
  * Parámetros (argumentos o variables de entorno):
  *   puerto socket   argumento 1 / WM_CENTRAL_PORT   (por defecto 5000)
@@ -2234,8 +3486,6 @@ public final class ServidorCentral {
         CentralService central = null;
         try {
             db = new BaseDatos(dbPath);
-            // Tras reiniciar CENTRAL ninguna WS se considera disponible hasta que su
-            // monitor vuelva a conectar y envíe su primer estado.
             db.desconectarTodasWS();
             central = new CentralService(db, kafkaHost, kafkaPort);
             central.iniciar();
@@ -2247,19 +3497,18 @@ public final class ServidorCentral {
                 baseDatos.close();
             }, "wm-central-shutdown"));
 
-            System.out.println("\n==================== WM_CENTRAL ====================");
-            System.out.println("Socket para monitores WS : puerto " + socketPort);
+            System.out.println("\n==================== WM_CENTRAL (RELEASE 2) ====================");
+            System.out.println("Socket para monitores WS : puerto " + socketPort + " (cifrado AES-256-GCM)");
             System.out.println("Kafka bootstrap          : " + kafkaHost + ":" + kafkaPort);
             System.out.println("SQLite                   : " + dbPath);
-            System.out.println("WS autorizadas           : " + env("WM_WS_ALLOWED_IDS", "(todas las válidas)"));
-            System.out.println("====================================================");
+            System.out.println("WS autorizadas           : " + env("WM_WS_ALLOWED_IDS", "(dadas de alta en WM_Registry)"));
+            System.out.println("================================================================");
 
             boolean grafico = false;
             if (UiSupport.guiEnabled()) {
                 grafico = lanzarInterfaz(servicio, socketPort, kafkaHost, kafkaPort, dbPath);
             }
             if (!grafico) {
-                // Sin escritorio (Docker, servidores) se mantiene el panel y el menú de consola.
                 central.mostrarPanel(true);
                 iniciarPanel(central);
                 iniciarConsolaAdmin(central);
@@ -2268,7 +3517,7 @@ public final class ServidorCentral {
             try (ServerSocket server = new ServerSocket()) {
                 server.setReuseAddress(true);
                 server.bind(new InetSocketAddress(socketPort));
-                System.out.println("CENTRAL iniciado. Esperando conexiones de monitores WS...");
+                System.out.println("CENTRAL iniciado. Esperando conexiones autenticadas de monitores WS...");
                 while (true) {
                     Socket socket = server.accept();
                     socket.setKeepAlive(true);
@@ -2332,7 +3581,8 @@ public final class ServidorCentral {
                     System.out.println("\n--- ADMIN CENTRAL (0 vuelve a mostrar el menú; no apaga CENTRAL) ---");
                     System.out.println("1. Mostrar panel   | 2. Registrar operario | 3. Mostrar operarios");
                     System.out.println("4. Iniciar riego   | 5. Bloquear WS (0=todas) | 6. Activar WS (0=todas)");
-                    System.out.println("7. Parar riego (0=todas) | 0. Mostrar menú de nuevo");
+                    System.out.println("7. Parar riego (0=todas) | 8. Restaurar/revocar claves WS (0=todas)");
+                    System.out.println("9. Ver registro de auditoría | 0. Mostrar menú de nuevo");
                     System.out.print("Opción: ");
                     if (!in.hasNextLine()) return;
                     String option = in.nextLine().trim();
@@ -2344,8 +3594,8 @@ public final class ServidorCentral {
                             if (!in.hasNextLine()) return;
                             String name = in.nextLine().trim();
                             System.out.println(central.registrarOperario(id, name)
-                                    ? "Operario registrado."
-                                    : "No se pudo registrar (ID duplicado o datos inválidos).");
+                                     ? "Operario registrado."
+                                     : "No se pudo registrar (ID duplicado o datos inválidos).");
                             break;
                         case "3":
                             List<Map<String,Object>> operators = central.listarOperarios();
@@ -2368,6 +3618,19 @@ public final class ServidorCentral {
                             break;
                         case "7":
                             central.adminOrden("STOP_IRRIGATION", enteroNoNegativo(in, "ID de WS (0=todas conectadas): "));
+                            break;
+                        case "8":
+                            int wsRev = enteroNoNegativo(in, "ID de WS cuyas claves desea restaurar/revocar (0=todas): ");
+                            central.restaurarClavesWS(wsRev);
+                            break;
+                        case "9":
+                            List<Map<String, Object>> eventos = central.listarAuditoria(30);
+                            if (eventos.isEmpty()) System.out.println("No hay eventos de auditoría.");
+                            for (Map<String, Object> ev : eventos) {
+                                System.out.printf("[%s] QUIEN=%s | DESDE=%s | ACCION=%s | %s%n",
+                                        ev.get("fechaHora"), ev.get("actor"), ev.get("ipOrigen"),
+                                        ev.get("accion"), ev.get("descripcion"));
+                            }
                             break;
                         case "0": System.out.println("CENTRAL sigue activo."); break;
                         default: System.out.println("Opción no válida.");
@@ -2433,9 +3696,7 @@ public final class ServidorCentral {
         catch (NumberFormatException e) { return porDefecto; }
     }
 }
-
 ```
-
 
 ## WM_Central/src/UiSupport.java
 
@@ -2468,24 +3729,32 @@ final class UiSupport {
         }
     }
 }
-
 ```
-
 
 ## WM_Central/src/WireProtocol.java
 
 ```java
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Base64;
 
 /**
- * Protocolo de tramas para el socket CENTRAL<->monitor WS.
+ * Protocolo de tramas para el socket CENTRAL<->monitor WS y monitor<->motor WS.
  * Cada trama es STX + DATA UTF-8 + ETX + LRC; LRC es XOR de los bytes DATA.
  * ENQ/ACK/NACK/EOT se transmiten como bytes de control individuales, no como texto.
+ *
+ * Release 2: incluye cifrado simétrico autenticado AES-256-GCM sobre el campo DATA
+ * (formato "ENC#<iv_base64url>#<ciphertext_base64url>") para proteger el canal contra
+ * ataques MITM, garantizando confidencialidad e integridad con una clave única por WS.
  */
 public final class WireProtocol {
     public static final int ENQ = 0x05;
@@ -2494,6 +3763,10 @@ public final class WireProtocol {
     public static final int STX = 0x02;
     public static final int ETX = 0x03;
     public static final int EOT = 0x04;
+
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final int GCM_IV_BYTES = 12;
+    private static final int GCM_TAG_BITS = 128;
 
     private WireProtocol() { }
 
@@ -2520,6 +3793,11 @@ public final class WireProtocol {
             out.write(lrc);
             out.flush();
         }
+    }
+
+    /** Envía una trama cuyo contenido DATA va cifrado con AES-256-GCM. */
+    public static void enviarTramaCifrada(OutputStream out, String data, String claveBase64) throws IOException {
+        enviarTrama(out, cifrar(data, claveBase64));
     }
 
     /** Lee una trama completa; el primer byte de la trama todavía está por leer. */
@@ -2549,6 +3827,102 @@ public final class WireProtocol {
         return new String(payload, StandardCharsets.UTF_8);
     }
 
+    // ------------------------------------------------------------ Cifrado simétrico AES-256-GCM
+
+    /** Genera una clave simétrica aleatoria de 256 bits codificada en Base64URL. */
+    public static String generarClaveSimetrica() {
+        byte[] key = new byte[32];
+        RANDOM.nextBytes(key);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(key);
+    }
+
+    /** Calcula el hash SHA-256 en hexadecimal minúsculas de una cadena. */
+    public static String sha256Hex(String valor) throws IOException {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(valor.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) sb.append(String.format("%02x", b & 0xFF));
+            return sb.toString();
+        } catch (Exception e) {
+            throw new IOException("Error calculando SHA-256: " + e.getMessage(), e);
+        }
+    }
+
+    /** Convierte un hash SHA-256 hexadecimal (64 caracteres) en una clave AES-256 Base64URL. */
+    public static String claveDesdeHexSha256(String hexSha256) throws IOException {
+        if (hexSha256 == null || hexSha256.trim().length() != 64) {
+            throw new IOException("Hash SHA-256 inválido para derivar clave");
+        }
+        String limpio = hexSha256.trim();
+        byte[] bytes = new byte[32];
+        for (int i = 0; i < 32; i++) {
+            int hi = Character.digit(limpio.charAt(i * 2), 16);
+            int lo = Character.digit(limpio.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) throw new IOException("Carácter no hexadecimal en hash SHA-256");
+            bytes[i] = (byte) ((hi << 4) + lo);
+        }
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    public static boolean esTramaCifrada(String trama) {
+        return trama != null && trama.startsWith("ENC#");
+    }
+
+    /** Cifra un texto con AES-256-GCM y devuelve "ENC#<iv>#<ciphertext>". */
+    public static String cifrar(String textoPlano, String claveBase64) throws IOException {
+        if (textoPlano == null) throw new IOException("No se puede cifrar un mensaje nulo");
+        if (claveBase64 == null || claveBase64.trim().isEmpty()) {
+            throw new IOException("Falta la clave simétrica para cifrar");
+        }
+        try {
+            byte[] keyBytes = decodificarClave(claveBase64);
+            byte[] iv = new byte[GCM_IV_BYTES];
+            RANDOM.nextBytes(iv);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(keyBytes, "AES"),
+                    new GCMParameterSpec(GCM_TAG_BITS, iv));
+            byte[] encrypted = cipher.doFinal(textoPlano.getBytes(StandardCharsets.UTF_8));
+            Base64.Encoder enc = Base64.getUrlEncoder().withoutPadding();
+            return "ENC#" + enc.encodeToString(iv) + "#" + enc.encodeToString(encrypted);
+        } catch (Exception e) {
+            throw new IOException("Error cifrando trama AES-256-GCM: " + e.getMessage(), e);
+        }
+    }
+
+    /** Descifra una trama con formato "ENC#<iv>#<ciphertext>" usando AES-256-GCM. */
+    public static String descifrar(String tramaCifrada, String claveBase64) throws IOException {
+        if (!esTramaCifrada(tramaCifrada)) {
+            throw new IOException("Se esperaba una trama cifrada (ENC#...)");
+        }
+        if (claveBase64 == null || claveBase64.trim().isEmpty()) {
+            throw new IOException("Falta la clave simétrica para descifrar");
+        }
+        String[] partes = tramaCifrada.split("#", -1);
+        if (partes.length != 3) {
+            throw new IOException("Formato de trama cifrada inválido");
+        }
+        try {
+            byte[] keyBytes = decodificarClave(claveBase64);
+            Base64.Decoder dec = Base64.getUrlDecoder();
+            byte[] iv = dec.decode(partes[1]);
+            byte[] ciphertext = dec.decode(partes[2]);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(keyBytes, "AES"),
+                    new GCMParameterSpec(GCM_TAG_BITS, iv));
+            byte[] plain = cipher.doFinal(ciphertext);
+            return new String(plain, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            throw new IOException("No se pudo descifrar la trama (clave inválida o mensaje alterado): " + e.getMessage(), e);
+        }
+    }
+
+    private static byte[] decodificarClave(String claveBase64) throws Exception {
+        byte[] raw = Base64.getUrlDecoder().decode(claveBase64.trim());
+        if (raw.length == 32) return raw;
+        return MessageDigest.getInstance("SHA-256").digest(raw);
+    }
+
     private static int xor(byte[] bytes) {
         int value = 0;
         for (byte b : bytes) value ^= (b & 0xFF);
@@ -2559,9 +3933,7 @@ public final class WireProtocol {
         public BadLrcException(String message) { super(message); }
     }
 }
-
 ```
-
 
 ## WM_FO/src/ClienteKafkaOperario.java
 
@@ -3199,9 +4571,7 @@ public final class ClienteKafkaOperario implements AutoCloseable {
         }
     }
 }
-
 ```
-
 
 ## WM_FO/src/FOFrame.java
 
@@ -4011,9 +5381,7 @@ final class FOFrame extends JFrame {
         }
     }
 }
-
 ```
-
 
 ## WM_FO/src/UiSupport.java
 
@@ -4041,9 +5409,7 @@ final class UiSupport {
         }
     }
 }
-
 ```
-
 
 ## WM_FO/src/WM_FO.java
 
@@ -4702,9 +6068,1309 @@ public final class WM_FO implements AutoCloseable {
         }
     }
 }
-
 ```
 
+## WM_Registry/src/WM_Registry.java
+
+```java
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
+
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Executors;
+
+/**
+ * WM_Registry: API REST segura (HTTPS/TLS) para el alta, baja y autenticación de Watering Stations.
+ *
+ * Endpoints:
+ *   GET    /api/registry/ws                     Listado de WS en el registro
+ *   PUT    /api/registry/ws/{id}                Alta / renovación de credenciales
+ *   GET    /api/registry/ws/{id}                Consulta del registro de una WS
+ *   POST   /api/registry/ws/{id}/authenticate   Verifica las credenciales de una WS
+ *   DELETE /api/registry/ws/{id}                Baja lógica de la WS e invalidación de claves
+ *
+ * La tabla WS se comparte con WM_Central y WM_API_Central. El token (credencial) se devuelve
+ * una sola vez durante el alta por el canal cifrado HTTPS; en SQLite solo se almacena su
+ * hash SHA-256 (credencial_hash), nunca la credencial en claro.
+ */
+public final class WM_Registry {
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<Map<String, Object>>() { };
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final int MAX_BODY_BYTES = 8192;
+
+    private final RegistryStore store;
+    private final HttpsServer server;
+
+    private WM_Registry(String host, int port, String dbPath, String keyStorePath, char[] keyStorePassword)
+            throws Exception {
+        this.store = new RegistryStore(dbPath);
+        asegurarKeystoreAutofirmado(keyStorePath, keyStorePassword);
+        SSLContext sslContext = crearContextoSSL(keyStorePath, keyStorePassword);
+        this.server = HttpsServer.create(new InetSocketAddress(host, port), 0);
+        this.server.setHttpsConfigurator(new HttpsConfigurator(sslContext) {
+            @Override
+            public void configure(com.sun.net.httpserver.HttpsParameters params) {
+                SSLParameters ssl = getSSLContext().getDefaultSSLParameters();
+                ssl.setProtocols(new String[] {"TLSv1.3", "TLSv1.2"});
+                params.setSSLParameters(ssl);
+            }
+        });
+        this.server.createContext("/api/registry/", new RegistryHandler(store));
+        this.server.setExecutor(Executors.newFixedThreadPool(8));
+    }
+
+    public static void main(String[] args) {
+        String host = env("WM_REGISTRY_HOST", "0.0.0.0");
+        int port = args.length >= 1 ? parsePort(args[0], 8443) : envInt("WM_REGISTRY_PORT", 8443);
+        String dbPath = args.length >= 2 ? args[1].trim() : env("WM_DB_PATH", buscarRutaBaseDatos());
+        String keyStorePath = args.length >= 3 ? args[2].trim() : env("WM_REGISTRY_KEYSTORE", "secrets/registry.p12");
+        String password = args.length >= 4 ? args[3].trim() : env("WM_REGISTRY_KEYSTORE_PASSWORD", "wm-registry-2026");
+
+        try {
+            WM_Registry registry = new WM_Registry(host, port, dbPath, keyStorePath, password.toCharArray());
+            Runtime.getRuntime().addShutdownHook(new Thread(registry::stop, "wm-registry-shutdown"));
+            registry.start();
+            System.out.println("====================================================");
+            System.out.println("WM_Registry escuchando por HTTPS en https://" + host + ":" + port);
+            System.out.println("SQLite compartida : " + dbPath);
+            System.out.println("Keystore PKCS12   : " + Paths.get(keyStorePath).toAbsolutePath());
+            System.out.println("Endpoints         : PUT/GET/DELETE /api/registry/ws/{id} | POST /api/registry/ws/{id}/authenticate");
+            System.out.println("====================================================");
+        } catch (Exception e) {
+            System.err.println("No se pudo iniciar WM_Registry: " + e.getMessage());
+            e.printStackTrace(System.err);
+            System.exit(1);
+        }
+    }
+
+    private void start() { server.start(); }
+
+    private void stop() {
+        server.stop(1);
+        store.close();
+    }
+
+    /**
+     * Si el keystore PKCS12 no existe o no se puede abrir con la contraseña actual,
+     * genera automáticamente un certificado autofirmado RSA con keytool.
+     */
+    private static void asegurarKeystoreAutofirmado(String ruta, char[] password) throws Exception {
+        Path path = Paths.get(ruta).toAbsolutePath().normalize();
+        if (Files.isRegularFile(path)) {
+            try (InputStream in = Files.newInputStream(path)) {
+                KeyStore ks = KeyStore.getInstance("PKCS12");
+                ks.load(in, password);
+                return;
+            } catch (Exception e) {
+                throw new IllegalStateException("No se pudo abrir el almacén TLS existente.", e);
+            }
+        }
+        Path parent = path.getParent();
+        if (parent != null) Files.createDirectories(parent);
+
+        String keytool = Paths.get(System.getProperty("java.home"), "bin",
+                System.getProperty("os.name", "").toLowerCase().contains("win") ? "keytool.exe" : "keytool").toString();
+        if (!new File(keytool).exists()) keytool = "keytool";
+
+        ProcessBuilder pb = new ProcessBuilder(
+                keytool, "-genkeypair",
+                "-alias", "wm-registry",
+                "-keyalg", "RSA",
+                "-keysize", "2048",
+                "-storetype", "PKCS12",
+                "-keystore", path.toString(),
+                "-storepass", new String(password),
+                "-keypass", new String(password),
+                "-validity", "3650",
+                "-dname", "CN=wm-registry, OU=SD, O=WaterManagement, L=Alicante, C=ES",
+                "-ext", env("WM_REGISTRY_CERT_SAN", "SAN=ip:127.0.0.1,dns:localhost")
+        );
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        byte[] salida = p.getInputStream().readAllBytes();
+        int code = p.waitFor();
+        if (code != 0 || !Files.isRegularFile(path)) {
+            throw new IllegalStateException("keytool falló al generar el keystore (" + code + "): "
+                    + new String(salida, StandardCharsets.UTF_8));
+        }
+        System.out.println("Keystore HTTPS autofirmado generado correctamente: " + path);
+    }
+
+    private static SSLContext crearContextoSSL(String ruta, char[] password) throws Exception {
+        Path path = Paths.get(ruta);
+        if (!Files.isRegularFile(path)) {
+            throw new IllegalArgumentException("No existe el keystore HTTPS: " + path.toAbsolutePath());
+        }
+        KeyStore keyStore = KeyStore.getInstance("PKCS12");
+        try (InputStream in = Files.newInputStream(path)) {
+            keyStore.load(in, password);
+        }
+        KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        kmf.init(keyStore, password);
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(kmf.getKeyManagers(), null, new SecureRandom());
+        return context;
+    }
+
+    private static final class RegistryHandler implements HttpHandler {
+        private final RegistryStore store;
+
+        RegistryHandler(RegistryStore store) { this.store = store; }
+
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            String remoteIp = exchange.getRemoteAddress() != null && exchange.getRemoteAddress().getAddress() != null
+                    ? exchange.getRemoteAddress().getAddress().getHostAddress()
+                    : String.valueOf(exchange.getRemoteAddress());
+            try {
+                cors(exchange);
+                String method = exchange.getRequestMethod().toUpperCase();
+                if ("OPTIONS".equals(method)) {
+                    exchange.sendResponseHeaders(204, -1);
+                    return;
+                }
+
+                String[] parts = exchange.getRequestURI().getPath().split("/");
+                // /api/registry/ws  o  /api/registry/ws/{id}  o  /api/registry/ws/{id}/authenticate
+                if (parts.length < 4 || !"api".equals(parts[1]) || !"registry".equals(parts[2])
+                        || !"ws".equals(parts[3])) {
+                    send(exchange, 404, error("Ruta no encontrada"));
+                    return;
+                }
+
+                if (parts.length == 4) {
+                    if (!"GET".equals(method)) { methodNotAllowed(exchange, "GET"); return; }
+                    send(exchange, 200, store.listar());
+                    return;
+                }
+
+                int wsId;
+                try { wsId = Integer.parseInt(parts[4]); }
+                catch (NumberFormatException e) { send(exchange, 400, error("El ID de WS debe ser un entero")); return; }
+                if (wsId <= 0) { send(exchange, 400, error("El ID de WS debe ser positivo")); return; }
+
+                boolean authenticateRoute = parts.length == 6 && "authenticate".equals(parts[5]);
+                if (parts.length > 6 || (parts.length == 6 && !authenticateRoute)) {
+                    send(exchange, 404, error("Ruta no encontrada"));
+                    return;
+                }
+
+                if (authenticateRoute) {
+                    if (!"POST".equals(method)) { methodNotAllowed(exchange, "POST"); return; }
+                    Map<String, Object> body = readJson(exchange);
+                    String credential = stringValue(body.get("credential"));
+                    if (credential == null || credential.isEmpty()) {
+                        send(exchange, 400, error("Falta el campo credential"));
+                        return;
+                    }
+                    String motivo = store.autenticar(wsId, credential);
+                    boolean valid = motivo == null;
+                    store.auditar("WS " + wsId, remoteIp,
+                            valid ? "AUTENTICACION_REGISTRY_OK" : "AUTENTICACION_REGISTRY_FALLIDA",
+                            valid ? "Credencial verificada en WM_Registry."
+                                    : "Autenticación denegada en WM_Registry: " + motivo);
+                    Map<String, Object> response = new LinkedHashMap<>();
+                    response.put("authenticated", valid);
+                    response.put("wsId", wsId);
+                    if (motivo != null) response.put("reason", motivo);
+                    send(exchange, valid ? 200 : 401, response);
+                    return;
+                }
+
+                if ("PUT".equals(method)) {
+                    Map<String, Object> body = readJson(exchange);
+                    String location = stringValue(body.get("location"));
+                    if (location == null || location.trim().isEmpty() || location.length() > 200) {
+                        send(exchange, 400, error("location es obligatorio y debe tener como máximo 200 caracteres"));
+                        return;
+                    }
+                    String credential = generarCredencial();
+                    String credentialHash = hash(credential);
+                    String expira;
+                    synchronized (store) {
+                        String reason = store.autenticar(wsId, bearer(exchange));
+                        if (reason != null && !"WS_NO_REGISTRADA".equals(reason) && !"TOKEN_CADUCADO".equals(reason)) {
+                            send(exchange, 403, error("Se requiere la credencial de la estación."));
+                            return;
+                        }
+                        expira = store.registrar(wsId, location.trim(), credentialHash);
+                    }
+                    store.auditar("WS " + wsId, remoteIp, "ALTA_WS_REGISTRY",
+                            "Estación registrada en WM_Registry con ubicación '" + location.trim()
+                                    + "' y credencial emitida (caduca en " + expira + ").");
+                    System.out.println("[WM_Registry] Alta WS " + wsId + " (" + location.trim()
+                            + ") desde " + remoteIp);
+                    Map<String, Object> response = new LinkedHashMap<>();
+                    response.put("registered", true);
+                    response.put("wsId", wsId);
+                    response.put("location", location.trim());
+                    response.put("credential", credential);
+                    response.put("credentialHash", credentialHash);
+                    response.put("expiresAt", expira);
+                    response.put("message", "Guarde esta credencial: solo se devuelve durante el alta y caduca en " + expira);
+                    send(exchange, 201, response);
+                    return;
+                }
+
+                if ("GET".equals(method)) {
+                    Map<String, Object> ws = store.consultar(wsId);
+                    if (ws == null) { send(exchange, 404, error("WS no registrada")); return; }
+                    send(exchange, 200, ws);
+                    return;
+                }
+
+                if ("DELETE".equals(method)) {
+                    boolean removed;
+                    synchronized (store) {
+                        if (store.autenticar(wsId, bearer(exchange)) != null) {
+                            send(exchange, 403, error("Credencial no válida."));
+                            return;
+                        }
+                        removed = store.darDeBaja(wsId);
+                    }
+                    if (!removed) { send(exchange, 404, error("WS no encontrada")); return; }
+                    store.auditar("WS " + wsId, remoteIp, "BAJA_WS_REGISTRY",
+                            "Estación dada de baja en WM_Registry; credenciales y clave simétrica invalidadas.");
+                    System.out.println("[WM_Registry] Baja WS " + wsId + " desde " + remoteIp);
+                    Map<String, Object> response = new LinkedHashMap<>();
+                    response.put("registered", false);
+                    response.put("wsId", wsId);
+                    response.put("message", "WS dada de baja");
+                    send(exchange, 200, response);
+                    return;
+                }
+
+                methodNotAllowed(exchange, "GET, PUT, DELETE");
+            } catch (IllegalArgumentException e) {
+                send(exchange, 400, error(e.getMessage()));
+            } catch (Exception e) {
+                System.err.println("Error en WM_Registry: " + e.getMessage());
+                send(exchange, 500, error("Error interno del Registry"));
+            } finally {
+                exchange.close();
+            }
+        }
+
+        private static String bearer(HttpExchange exchange) {
+            String header = exchange.getRequestHeaders().getFirst("Authorization");
+            return header != null && header.startsWith("Bearer ") ? header.substring(7) : "";
+        }
+
+        private static void cors(HttpExchange exchange) {
+            exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+            exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, OPTIONS");
+            exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
+        }
+
+        private static Map<String, Object> readJson(HttpExchange exchange) throws IOException {
+            byte[] bytes = readLimited(exchange.getRequestBody(), MAX_BODY_BYTES);
+            if (bytes.length == 0) throw new IllegalArgumentException("El cuerpo JSON es obligatorio");
+            try { return JSON.readValue(bytes, MAP_TYPE); }
+            catch (Exception e) { throw new IllegalArgumentException("JSON no válido"); }
+        }
+
+        private static byte[] readLimited(InputStream in, int max) throws IOException {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                if (out.size() + read > max) throw new IllegalArgumentException("Cuerpo demasiado grande");
+                out.write(buffer, 0, read);
+            }
+            return out.toByteArray();
+        }
+
+        private static String stringValue(Object value) {
+            return value == null ? null : String.valueOf(value);
+        }
+
+        private static void methodNotAllowed(HttpExchange exchange, String allowed) throws IOException {
+            exchange.getResponseHeaders().set("Allow", allowed);
+            send(exchange, 405, error("Método no permitido"));
+        }
+
+        private static Map<String, Object> error(String message) {
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("error", message == null ? "Error" : message);
+            return response;
+        }
+
+        private static void send(HttpExchange exchange, int status, Object response) throws IOException {
+            byte[] bytes = JSON.writeValueAsBytes(response);
+            exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+            exchange.getResponseHeaders().set("Cache-Control", "no-store");
+            exchange.sendResponseHeaders(status, bytes.length);
+            exchange.getResponseBody().write(bytes);
+        }
+    }
+
+    /** Acceso SQLite sincronizado porque se comparte una única conexión entre peticiones. */
+    private static final class RegistryStore {
+        private final Connection connection;
+
+        RegistryStore(String dbPath) throws SQLException, IOException {
+            Path path = Paths.get(dbPath);
+            Path parent = path.toAbsolutePath().getParent();
+            if (parent != null) Files.createDirectories(parent);
+            connection = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
+            try (Statement st = connection.createStatement()) {
+                st.execute("PRAGMA busy_timeout=5000");
+                st.execute("PRAGMA journal_mode=WAL");
+                st.execute("PRAGMA foreign_keys=ON");
+                st.execute("CREATE TABLE IF NOT EXISTS WS ("
+                        + "id_ws INTEGER PRIMARY KEY, "
+                        + "ubicacion TEXT NOT NULL, "
+                        + "ultima_conexion TEXT, "
+                        + "estado TEXT NOT NULL DEFAULT 'DESCONECTADA', "
+                        + "cant_agua REAL NOT NULL DEFAULT 0, "
+                        + "credencial_hash TEXT, "
+                        + "credencial_expira TEXT, "
+                        + "registrada INTEGER NOT NULL DEFAULT 0, "
+                        + "clave_simetrica TEXT, "
+                        + "clave_revocada INTEGER NOT NULL DEFAULT 0, "
+                        + "alerta_clima INTEGER NOT NULL DEFAULT 0, "
+                        + "motivo_clima TEXT)");
+                st.execute("CREATE TABLE IF NOT EXISTS Auditoria ("
+                        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        + "fecha_hora TEXT NOT NULL, "
+                        + "actor TEXT NOT NULL, "
+                        + "ip_origen TEXT NOT NULL, "
+                        + "accion TEXT NOT NULL, "
+                        + "descripcion TEXT NOT NULL)");
+            }
+            ensureColumn("credencial_hash", "TEXT");
+            ensureColumn("credencial_expira", "TEXT");
+            ensureColumn("registrada", "INTEGER NOT NULL DEFAULT 0");
+            ensureColumn("clave_simetrica", "TEXT");
+            ensureColumn("clave_revocada", "INTEGER NOT NULL DEFAULT 0");
+            ensureColumn("alerta_clima", "INTEGER NOT NULL DEFAULT 0");
+            ensureColumn("motivo_clima", "TEXT");
+        }
+
+        private void ensureColumn(String name, String definition) throws SQLException {
+            boolean found = false;
+            try (Statement st = connection.createStatement(); ResultSet rs = st.executeQuery("PRAGMA table_info(WS)")) {
+                while (rs.next()) if (name.equalsIgnoreCase(rs.getString("name"))) found = true;
+            }
+            if (!found) try (Statement st = connection.createStatement()) {
+                st.execute("ALTER TABLE WS ADD COLUMN " + name + " " + definition);
+            }
+        }
+
+        synchronized String registrar(int id, String location, String credentialHash) throws SQLException {
+            String now = Instant.now().toString();
+            String expira = credencialExpira().toString();
+            String sql = "INSERT INTO WS(id_ws,ubicacion,ultima_conexion,estado,cant_agua,credencial_hash,credencial_expira,registrada,clave_simetrica,clave_revocada) "
+                    + "VALUES(?,?,?,'DESCONECTADA',0,?,?,1,NULL,0) "
+                    + "ON CONFLICT(id_ws) DO UPDATE SET ubicacion=excluded.ubicacion, "
+                    + "ultima_conexion=excluded.ultima_conexion, credencial_hash=excluded.credencial_hash, "
+                    + "credencial_expira=excluded.credencial_expira, "
+                    + "registrada=1, clave_simetrica=NULL, clave_revocada=0, estado='DESCONECTADA'";
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                ps.setInt(1, id);
+                ps.setString(2, location);
+                ps.setString(3, now);
+                ps.setString(4, credentialHash);
+                ps.setString(5, expira);
+                ps.executeUpdate();
+            }
+            return expira;
+        }
+
+        /** Fecha de expiración de las credenciales emitidas (token caducable). */
+        private static Instant credencialExpira() {
+            long horas = 24;
+            try { horas = Long.parseLong(env("WM_REGISTRY_TOKEN_TTL_HOURS", "24").trim()); }
+            catch (NumberFormatException ignorada) { }
+            if (horas <= 0) horas = 24;
+            return Instant.now().plus(Duration.ofHours(horas));
+        }
+
+        /** Devuelve null si la credencial es válida, o un motivo de fallo en caso contrario. */
+        synchronized String autenticar(int id, String credential) throws Exception {
+            String expected = null;
+            String expira = null;
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "SELECT credencial_hash, credencial_expira FROM WS WHERE id_ws=? AND registrada=1")) {
+                ps.setInt(1, id);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        expected = rs.getString("credencial_hash");
+                        expira = rs.getString("credencial_expira");
+                    }
+                }
+            }
+            if (expected == null) return "WS_NO_REGISTRADA";
+            if (!MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8), hash(credential).getBytes(StandardCharsets.UTF_8))) return "CREDENCIAL_INVALIDA";
+            if (expira != null && !expira.trim().isEmpty()) {
+                try {
+                    if (Instant.parse(expira.trim()).isBefore(Instant.now())) return "TOKEN_CADUCADO";
+                } catch (Exception e) {
+                    return "TOKEN_CADUCADO";
+                }
+            }
+            return null;
+        }
+
+        synchronized Map<String, Object> consultar(int id) throws SQLException {
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "SELECT id_ws,ubicacion,estado,registrada,ultima_conexion,clave_revocada FROM WS WHERE id_ws=?")) {
+                ps.setInt(1, id);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) return null;
+                    Map<String, Object> response = new LinkedHashMap<>();
+                    response.put("wsId", rs.getInt("id_ws"));
+                    response.put("location", rs.getString("ubicacion"));
+                    response.put("state", rs.getString("estado"));
+                    response.put("registered", rs.getInt("registrada") == 1);
+                    response.put("keyRevoked", rs.getInt("clave_revocada") == 1);
+                    response.put("lastConnection", rs.getString("ultima_conexion"));
+                    return response;
+                }
+            }
+        }
+
+        synchronized List<Map<String, Object>> listar() throws SQLException {
+            List<Map<String, Object>> list = new ArrayList<>();
+            try (Statement st = connection.createStatement();
+                 ResultSet rs = st.executeQuery(
+                         "SELECT id_ws,ubicacion,estado,registrada,ultima_conexion,clave_revocada FROM WS ORDER BY id_ws")) {
+                while (rs.next()) {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("wsId", rs.getInt("id_ws"));
+                    item.put("location", rs.getString("ubicacion"));
+                    item.put("state", rs.getString("estado"));
+                    item.put("registered", rs.getInt("registrada") == 1);
+                    item.put("keyRevoked", rs.getInt("clave_revocada") == 1);
+                    item.put("lastConnection", rs.getString("ultima_conexion"));
+                    list.add(item);
+                }
+            }
+            return list;
+        }
+
+        synchronized boolean darDeBaja(int id) throws SQLException {
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "UPDATE WS SET registrada=0, credencial_hash=NULL, clave_simetrica=NULL, clave_revocada=0, estado='DESCONECTADA' WHERE id_ws=?")) {
+                ps.setInt(1, id);
+                return ps.executeUpdate() > 0;
+            }
+        }
+
+        synchronized void auditar(String actor, String ipOrigen, String accion, String descripcion) {
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "INSERT INTO Auditoria(fecha_hora,actor,ip_origen,accion,descripcion) VALUES(?,?,?,?,?)")) {
+                ps.setString(1, Instant.now().toString());
+                ps.setString(2, actor);
+                ps.setString(3, ipOrigen == null ? "-" : ipOrigen);
+                ps.setString(4, accion);
+                ps.setString(5, descripcion);
+                ps.executeUpdate();
+            } catch (SQLException e) {
+                System.err.println("Error registrando auditoría en WM_Registry: " + e.getMessage());
+            }
+        }
+
+        synchronized void close() {
+            try { connection.close(); } catch (SQLException e) {
+                System.err.println("Error cerrando SQLite de WM_Registry: " + e.getMessage());
+            }
+        }
+    }
+
+    private static String generarCredencial() {
+        byte[] token = new byte[32];
+        RANDOM.nextBytes(token);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(token);
+    }
+
+    private static String hash(String value) throws Exception {
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+        StringBuilder hex = new StringBuilder(digest.length * 2);
+        for (byte b : digest) hex.append(String.format("%02x", b & 0xff));
+        return hex.toString();
+    }
+
+    private static String env(String name, String fallback) {
+        String value = System.getenv(name);
+        return value == null || value.trim().isEmpty() ? fallback : value.trim();
+    }
+
+    private static int envInt(String name, int fallback) {
+        try { return Integer.parseInt(env(name, Integer.toString(fallback))); }
+        catch (NumberFormatException e) { return fallback; }
+    }
+
+    private static int parsePort(String s, int fallback) {
+        try { return Integer.parseInt(s.trim()); }
+        catch (NumberFormatException e) { return fallback; }
+    }
+
+    private static String buscarRutaBaseDatos() {
+        String[] candidatas = {
+                "database/watermanagement.db",
+                "../database/watermanagement.db",
+                "../../database/watermanagement.db"
+        };
+        for (String candidata : candidatas) {
+            if (Files.isRegularFile(Paths.get(candidata))) return candidata;
+        }
+        return candidatas[0];
+    }
+}
+```
+
+## WM_W/src/WM_W.java
+
+```java
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Scanner;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * WM_W - Weather Control Office (WaterManagement Release 2).
+ *
+ * Responsabilidades:
+ *  - Mantener una lista de ciudades modificable durante la ejecucion.
+ *  - Consultar OpenWeather Current Weather Data cada cuatro segundos por ciudad.
+ *  - Considerar adversas las condiciones con temperatura < 0 C o lluvia.
+ *  - Notificar a API_Central cuando una ciudad entra en alerta y cuando se recupera.
+ *
+ * Java 11. Configuracion mediante variables de entorno; no contiene API keys ni
+ * direcciones privadas codificadas en el fuente.
+ */
+public final class WM_W {
+    private static final ObjectMapper JSON = new ObjectMapper()
+            .enable(SerializationFeature.INDENT_OUTPUT);
+
+    /** Clave de OpenWeather mutable: se carga de entorno o fichero y puede cambiarse en el menú. */
+    private static volatile String apiKeyActual = "";
+
+    private WM_W() { }
+
+    public static void main(String[] args) {
+        apiKeyActual = cargarApiKey();
+        if (apiKeyActual.isEmpty()) {
+            System.err.println("No se ha encontrado la API key de OpenWeather. Indíquela con WM_OPENWEATHER_API_KEY, "
+                    + "en el fichero " + ficheroApiKey() + " o desde la opción 6 del menú.");
+        }
+
+        long intervalMs;
+        try {
+            intervalMs = Long.parseLong(env("WM_WEATHER_INTERVAL_MS", "4000").trim());
+            if (intervalMs < 1000L) {
+                throw new NumberFormatException("El intervalo minimo admitido es 1000 ms.");
+            }
+        } catch (NumberFormatException e) {
+            System.err.println("WM_WEATHER_INTERVAL_MS debe ser un entero >= 1000 (milisegundos). Se esperaba 4000 por defecto.");
+            return;
+        }
+
+        Path citiesFile = Paths.get(env("WM_W_CITIES_FILE", "config/cities.json")).toAbsolutePath().normalize();
+        String centralBaseUrl = env("WM_API_CENTRAL_URL", "http://localhost:8080").trim();
+        String centralAlertPath = env("WM_API_CENTRAL_ALERT_PATH", "/api/alerta").trim();
+
+        try {
+            OpenWeatherClient openWeather = new OpenWeatherClient();
+            CityRepository repository = new CityRepository(citiesFile);
+            List<WeatherLocation> initialLocations = repository.load();
+
+            // Si el fichero contiene ciudades sin coordenadas, se resuelven al arrancar.
+            List<WeatherLocation> resolved = new ArrayList<>();
+            boolean changed = false;
+            for (WeatherLocation location : initialLocations) {
+                if (location == null || location.getQuery() == null || location.getQuery().trim().isEmpty()) {
+                    System.err.println("Se ignora una ciudad vacia o mal formada en " + citiesFile);
+                    changed = true;
+                    continue;
+                }
+                if (!location.hasCoordinates()) {
+                    try {
+                        location = openWeather.resolveCity(location.getQuery());
+                        changed = true;
+                    } catch (Exception e) {
+                        System.err.println("No se pudo resolver '" + location.getQuery() + "': " + e.getMessage());
+                        continue;
+                    }
+                }
+                resolved.add(location);
+            }
+            if (changed) repository.save(resolved);
+
+            CentralNotifier notifier = new CentralNotifier(centralBaseUrl, centralAlertPath);
+            WeatherMonitor monitor = new WeatherMonitor(openWeather, notifier, intervalMs);
+            monitor.replaceLocations(resolved);
+
+            ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread thread = new Thread(r, "wm-w-weather-poller");
+                thread.setDaemon(true);
+                return thread;
+            });
+            scheduler.scheduleAtFixedRate(monitor::pollAll, 0L, intervalMs, TimeUnit.MILLISECONDS);
+
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                scheduler.shutdownNow();
+                System.out.println("WM_W detenido.");
+            }, "wm-w-shutdown"));
+
+            System.out.println("====================================================");
+            System.out.println("WM_W - WEATHER CONTROL OFFICE");
+            System.out.println("OpenWeather Current Weather Data: habilitado");
+            System.out.println("Intervalo de consulta: " + intervalMs + " ms");
+            System.out.println("API_Central: " + centralBaseUrl + centralAlertPath);
+            System.out.println("Fichero de ciudades: " + citiesFile);
+            System.out.println("Ciudades cargadas: " + resolved.size());
+            System.out.println("====================================================");
+            runMenu(openWeather, repository, monitor, scheduler);
+        } catch (IOException e) {
+            System.err.println("No se pudo iniciar WM_W: " + e.getMessage());
+        }
+    }
+
+    private static void runMenu(OpenWeatherClient openWeather, CityRepository repository,
+                                WeatherMonitor monitor, ScheduledExecutorService scheduler) {
+        try (Scanner scanner = new Scanner(System.in, StandardCharsets.UTF_8.name())) {
+            boolean running = true;
+            while (running) {
+                printMenu();
+                System.out.print("Opcion: ");
+                if (!scanner.hasNextLine()) break;
+                String option = scanner.nextLine().trim();
+                try {
+                    switch (option) {
+                        case "1":
+                            showLocations(monitor.getLocations());
+                            break;
+                        case "2":
+                            addLocation(scanner, openWeather, repository, monitor);
+                            break;
+                        case "3":
+                            modifyLocation(scanner, openWeather, repository, monitor);
+                            break;
+                        case "4":
+                            removeLocation(scanner, repository, monitor);
+                            break;
+                        case "5":
+                            System.out.println("Intervalo configurado: " + env("WM_WEATHER_INTERVAL_MS", "4000") + " ms");
+                            System.out.println("API_Central: " + env("WM_API_CENTRAL_URL", "http://localhost:8080")
+                                    + env("WM_API_CENTRAL_ALERT_PATH", "/api/alerta"));
+                            System.out.println("Fichero de API key: " + ficheroApiKey());
+                            System.out.println("API key: " + (apiKeyActual.isEmpty()
+                                    ? "NO configurada (opcion 6)" : acortarClave(apiKeyActual)));
+                            System.out.println("Las consultas y notificaciones siguen ejecutandose en segundo plano.");
+                            break;
+                        case "6":
+                            System.out.print("Nueva API key de OpenWeather: ");
+                            if (!scanner.hasNextLine()) break;
+                            String nuevaClave = scanner.nextLine().trim();
+                            if (nuevaClave.isEmpty()) {
+                                System.out.println("La API key no puede estar vacia.");
+                            } else {
+                                apiKeyActual = nuevaClave;
+                                guardarApiKeyEnArchivo(nuevaClave);
+                                System.out.println("API key actualizada en tiempo de ejecucion (sin reiniciar WM_W).");
+                            }
+                            break;
+                        case "0":
+                            running = false;
+                            break;
+                        default:
+                            System.out.println("Opcion no valida.");
+                    }
+                } catch (Exception e) {
+                    System.err.println("No se pudo completar la operacion: " + e.getMessage());
+                }
+            }
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
+
+    private static void printMenu() {
+        System.out.println();
+        System.out.println("--------------- MENU WM_W ----------------");
+        System.out.println("1. Listar ciudades monitorizadas");
+        System.out.println("2. Anadir una ciudad");
+        System.out.println("3. Modificar una ciudad");
+        System.out.println("4. Eliminar una ciudad");
+        System.out.println("5. Mostrar configuracion");
+        System.out.println("6. Establecer API key de OpenWeather");
+        System.out.println("0. Salir");
+        System.out.println("-------------------------------------------");
+    }
+
+    private static void showLocations(List<WeatherLocation> locations) {
+        if (locations.isEmpty()) {
+            System.out.println("No hay ciudades configuradas. Utilice la opcion 2 para anadir una.");
+            return;
+        }
+        for (int i = 0; i < locations.size(); i++) {
+            WeatherLocation location = locations.get(i);
+            System.out.printf(Locale.ROOT, "%d. %s | lat=%.5f | lon=%.5f%n",
+                    i + 1, location.displayName(), location.getLatitude(), location.getLongitude());
+        }
+    }
+
+    private static void addLocation(Scanner scanner, OpenWeatherClient openWeather,
+                                    CityRepository repository, WeatherMonitor monitor) throws IOException, InterruptedException {
+        System.out.print("Ciudad (recomendado: Ciudad, codigo de pais; ej. Alicante, ES): ");
+        if (!scanner.hasNextLine()) return;
+        String query = scanner.nextLine().trim();
+        if (query.isEmpty()) {
+            System.out.println("La ciudad no puede estar vacia.");
+            return;
+        }
+        WeatherLocation location = openWeather.resolveCity(query);
+        List<WeatherLocation> locations = new ArrayList<>(monitor.getLocations());
+        if (containsQuery(locations, location.getQuery())) {
+            System.out.println("Esa ciudad ya esta monitorizada.");
+            return;
+        }
+        locations.add(location);
+        repository.save(locations);
+        monitor.replaceLocations(locations);
+        System.out.println("Ciudad anadida: " + location.displayName() + ". Se consultara en el siguiente ciclo.");
+    }
+
+    private static void modifyLocation(Scanner scanner, OpenWeatherClient openWeather,
+                                       CityRepository repository, WeatherMonitor monitor) throws IOException, InterruptedException {
+        List<WeatherLocation> locations = new ArrayList<>(monitor.getLocations());
+        if (locations.isEmpty()) {
+            System.out.println("No hay ciudades que modificar.");
+            return;
+        }
+        showLocations(locations);
+        System.out.print("Numero de ciudad que desea modificar: ");
+        if (!scanner.hasNextLine()) return;
+        int index = parseIndex(scanner.nextLine(), locations.size());
+        if (index < 0) {
+            System.out.println("Numero no valido.");
+            return;
+        }
+        System.out.print("Nueva ciudad (ej. Valencia, ES): ");
+        if (!scanner.hasNextLine()) return;
+        String query = scanner.nextLine().trim();
+        if (query.isEmpty()) {
+            System.out.println("La ciudad no puede estar vacia.");
+            return;
+        }
+        WeatherLocation replacement = openWeather.resolveCity(query);
+        for (int i = 0; i < locations.size(); i++) {
+            if (i != index && sameQuery(locations.get(i).getQuery(), replacement.getQuery())) {
+                System.out.println("La ciudad indicada ya esta en la lista.");
+                return;
+            }
+        }
+        locations.set(index, replacement);
+        repository.save(locations);
+        monitor.replaceLocations(locations);
+        System.out.println("Ciudad modificada: " + replacement.displayName());
+    }
+
+    private static void removeLocation(Scanner scanner, CityRepository repository,
+                                       WeatherMonitor monitor) throws IOException {
+        List<WeatherLocation> locations = new ArrayList<>(monitor.getLocations());
+        if (locations.isEmpty()) {
+            System.out.println("No hay ciudades que eliminar.");
+            return;
+        }
+        showLocations(locations);
+        System.out.print("Numero de ciudad que desea eliminar: ");
+        if (!scanner.hasNextLine()) return;
+        int index = parseIndex(scanner.nextLine(), locations.size());
+        if (index < 0) {
+            System.out.println("Numero no valido.");
+            return;
+        }
+        WeatherLocation removed = locations.remove(index);
+        repository.save(locations);
+        monitor.replaceLocations(locations);
+        System.out.println("Ciudad eliminada: " + removed.displayName());
+    }
+
+    private static int parseIndex(String value, int size) {
+        try {
+            int parsed = Integer.parseInt(value.trim()) - 1;
+            return parsed >= 0 && parsed < size ? parsed : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private static boolean containsQuery(List<WeatherLocation> locations, String query) {
+        for (WeatherLocation location : locations) {
+            if (sameQuery(location.getQuery(), query)) return true;
+        }
+        return false;
+    }
+
+    private static boolean sameQuery(String first, String second) {
+        return first != null && second != null
+                && first.trim().equalsIgnoreCase(second.trim());
+    }
+
+    private static String env(String name, String defaultValue) {
+        String value = System.getenv(name);
+        return value == null || value.trim().isEmpty() ? defaultValue : value;
+    }
+
+    /** Ruta del fichero donde se guarda la API key de OpenWeather. */
+    private static Path ficheroApiKey() {
+        return Paths.get(env("WM_OPENWEATHER_KEY_FILE", "config/openweather.key")).toAbsolutePath().normalize();
+    }
+
+    /** Carga la API key: primero de la variable de entorno y, si no, del fichero. */
+    private static String cargarApiKey() {
+        String desdeEntorno = env("WM_OPENWEATHER_API_KEY", env("OPENWEATHER_API_KEY", "")).trim();
+        if (!desdeEntorno.isEmpty()) return desdeEntorno;
+        Path fichero = ficheroApiKey();
+        try {
+            if (Files.isRegularFile(fichero)) {
+                String valor = new String(Files.readAllBytes(fichero), StandardCharsets.UTF_8).trim();
+                if (!valor.isEmpty()) {
+                    System.out.println("API key de OpenWeather cargada desde " + fichero);
+                    return valor;
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("No se pudo leer la API key desde " + fichero + ": " + e.getMessage());
+        }
+        return "";
+    }
+
+    /** Persiste la API key en el fichero para que se cargue en siguientes arranques. */
+    private static void guardarApiKeyEnArchivo(String clave) {
+        try {
+            Path fichero = ficheroApiKey();
+            if (fichero.getParent() != null) Files.createDirectories(fichero.getParent());
+            Files.write(fichero, clave.trim().getBytes(StandardCharsets.UTF_8));
+            System.out.println("API key guardada en " + fichero);
+        } catch (Exception e) {
+            System.err.println("No se pudo guardar la API key en " + ficheroApiKey() + ": " + e.getMessage());
+        }
+    }
+
+    private static String acortarClave(String clave) {
+        if (clave == null || clave.length() <= 8) return clave == null ? "-" : clave;
+        return clave.substring(0, 4) + "..." + clave.substring(clave.length() - 4);
+    }
+
+    /** Persistencia JSON de la lista de ciudades y sus coordenadas resueltas. */
+    private static final class CityRepository {
+        private final Path file;
+
+        private CityRepository(Path file) {
+            this.file = file;
+        }
+
+        private synchronized List<WeatherLocation> load() throws IOException {
+            if (!Files.exists(file)) {
+                Path parent = file.getParent();
+                if (parent != null) Files.createDirectories(parent);
+                JSON.writeValue(file.toFile(), Collections.emptyList());
+                return new ArrayList<>();
+            }
+            if (Files.size(file) == 0L) return new ArrayList<>();
+            List<WeatherLocation> result = JSON.readValue(file.toFile(), new TypeReference<List<WeatherLocation>>() { });
+            return result == null ? new ArrayList<>() : new ArrayList<>(result);
+        }
+
+        private synchronized void save(List<WeatherLocation> locations) throws IOException {
+            Path parent = file.getParent();
+            if (parent != null) Files.createDirectories(parent);
+            Path temporary = file.resolveSibling(file.getFileName().toString() + ".tmp");
+            JSON.writeValue(temporary.toFile(), locations);
+            try {
+                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+    }
+
+    /** Cliente HTTP de OpenWeather: geocoding al modificar ciudades y Current Weather al monitorizar. */
+    private static final class OpenWeatherClient {
+        private static final String GEO_URL = "https://api.openweathermap.org/geo/1.0/direct";
+        private static final String WEATHER_URL = "https://api.openweathermap.org/data/2.5/weather";
+        private final HttpClient client;
+
+        private OpenWeatherClient() {
+            this.client = HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofSeconds(6))
+                    .followRedirects(HttpClient.Redirect.NORMAL)
+                    .build();
+        }
+
+        private WeatherLocation resolveCity(String query) throws IOException, InterruptedException {
+            String url = GEO_URL + "?q=" + encode(query) + "&limit=1&appid=" + encode(apiKeyActual);
+            JsonNode results = getJson(url, "Geocoding OpenWeather");
+            if (!results.isArray() || results.size() == 0) {
+                throw new IOException("OpenWeather no encuentra la ciudad '" + query
+                        + "'. Pruebe con 'Ciudad, codigo de pais', por ejemplo 'Alicante, ES'.");
+            }
+            JsonNode selected = results.get(0);
+            double lat = requiredDouble(selected, "lat");
+            double lon = requiredDouble(selected, "lon");
+            String name = text(selected, "name", query);
+            String country = text(selected, "country", "");
+            String state = text(selected, "state", "");
+            return new WeatherLocation(query.trim(), name, country, state, lat, lon);
+        }
+
+        private WeatherReading currentWeather(WeatherLocation location) throws IOException, InterruptedException {
+            String url = WEATHER_URL + "?lat=" + location.getLatitude()
+                    + "&lon=" + location.getLongitude()
+                    + "&appid=" + encode(apiKeyActual)
+                    + "&units=metric&lang=es";
+            JsonNode root = getJson(url, "Current Weather Data");
+            JsonNode main = root.path("main");
+            if (!main.has("temp") || !main.get("temp").isNumber()) {
+                throw new IOException("La respuesta de OpenWeather no contiene main.temp numerico.");
+            }
+            double temperature = main.get("temp").asDouble();
+            if (!Double.isFinite(temperature)) {
+                throw new IOException("OpenWeather ha devuelto una temperatura no valida.");
+            }
+
+            JsonNode weather = root.path("weather");
+            String weatherMain = weather.isArray() && weather.size() > 0
+                    ? text(weather.get(0), "main", "Unknown") : "Unknown";
+            String description = weather.isArray() && weather.size() > 0
+                    ? text(weather.get(0), "description", "") : "";
+            double rainMm = root.path("rain").path("1h").asDouble(0.0);
+            String mainLower = weatherMain.toLowerCase(Locale.ROOT);
+            boolean rain = rainMm > 0.0 || mainLower.equals("rain")
+                    || mainLower.equals("drizzle") || mainLower.equals("thunderstorm");
+            boolean freezing = temperature < 0.0;
+            boolean adverse = freezing || rain;
+            String reason;
+            if (freezing && rain) reason = "FREEZING_AND_RAIN";
+            else if (freezing) reason = "FREEZING";
+            else if (rain) reason = "RAIN";
+            else reason = "NONE";
+
+            return new WeatherReading(temperature, weatherMain, description, rain, rainMm,
+                    freezing, adverse, reason, Instant.now().toString());
+        }
+
+        private JsonNode getJson(String url, String operation) throws IOException, InterruptedException {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("Accept", "application/json")
+                    .header("User-Agent", "WaterManagement-WM_W/2.0")
+                    .GET().build();
+            HttpResponse<String> response = client.send(request,
+                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                String body = response.body() == null ? "" : response.body();
+                if (body.length() > 300) body = body.substring(0, 300);
+                throw new IOException(operation + " respondio HTTP " + response.statusCode() + ": " + body);
+            }
+            try {
+                return JSON.readTree(response.body());
+            } catch (Exception e) {
+                throw new IOException(operation + " devolvio JSON no valido.", e);
+            }
+        }
+
+        private static String encode(String value) {
+            return URLEncoder.encode(value, StandardCharsets.UTF_8);
+        }
+
+        private static double requiredDouble(JsonNode node, String field) throws IOException {
+            JsonNode value = node.get(field);
+            if (value == null || !value.isNumber() || !Double.isFinite(value.asDouble())) {
+                throw new IOException("Respuesta de geocoding sin coordenada valida: " + field);
+            }
+            return value.asDouble();
+        }
+
+        private static String text(JsonNode node, String field, String fallback) {
+            JsonNode value = node.get(field);
+            return value == null || value.isNull() ? fallback : value.asText(fallback);
+        }
+    }
+
+    /** Envia los cambios de estado meteorologico al endpoint REST de API_Central. */
+    private static final class CentralNotifier {
+        private final String endpoint;
+        private final String serviceStatusUrl;
+        private final HttpClient client;
+
+        private CentralNotifier(String baseUrl, String alertPath) {
+            String base = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
+            String path = alertPath.startsWith("/") ? alertPath : "/" + alertPath;
+            this.endpoint = base + path;
+            this.serviceStatusUrl = base + "/api/estado-meteo";
+            this.client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        }
+
+        private boolean reportAvailability(WeatherLocation location, boolean available) {
+            try {
+                String body = JSON.writeValueAsString(Map.of("ciudad", location.getQuery(), "disponible", available));
+                HttpRequest request = HttpRequest.newBuilder(URI.create(serviceStatusUrl))
+                        .timeout(Duration.ofSeconds(7)).header("Content-Type", "application/json")
+                        .PUT(HttpRequest.BodyPublishers.ofString(body)).build();
+                return client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode() == 200;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (IOException e) {
+                System.err.println("Error comunicando disponibilidad de OpenWeather a API_Central.");
+            }
+            return false;
+        }
+
+        private boolean notify(WeatherLocation location, WeatherReading reading, boolean active) {
+            // Contrato real de API_Central (ApiCentral.java): PUT /api/alerta
+            // { ciudad, alerta, motivo, temperatura, lluvia }
+            Map<String, Object> event = new LinkedHashMap<>();
+            event.put("ciudad", location.getQuery());
+            event.put("alerta", active);
+            event.put("motivo", active ? reading.reason : "NONE");
+            event.put("temperatura", reading.temperatureC);
+            event.put("lluvia", reading.rain);
+
+            try {
+                String body = JSON.writeValueAsString(event);
+                HttpRequest request = HttpRequest.newBuilder(URI.create(endpoint))
+                        .timeout(Duration.ofSeconds(7))
+                        .header("Content-Type", "application/json; charset=utf-8")
+                        .header("Accept", "application/json")
+                        .PUT(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
+                        .build();
+                HttpResponse<String> response = client.send(request,
+                        HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (response.statusCode() >= 200 && response.statusCode() < 300) {
+                    System.out.println("[API_Central] " + (active ? "Alerta enviada" : "Cancelacion enviada")
+                            + " para " + location.displayName() + " (HTTP " + response.statusCode() + ").");
+                    return true;
+                }
+                System.err.println("[API_Central] HTTP " + response.statusCode() + " al notificar "
+                        + location.displayName() + ". Se reintentara en el siguiente ciclo.");
+            } catch (Exception e) {
+                System.err.println("[API_Central] No se pudo notificar " + location.displayName()
+                        + ": " + e.getMessage() + ". Se reintentara en el siguiente ciclo.");
+            }
+            return false;
+        }
+    }
+
+    /** Consulta las ciudades y notifica unicamente cambios de estado para no inundar API_Central. */
+    private static final class WeatherMonitor {
+        private final OpenWeatherClient openWeather;
+        private final CentralNotifier notifier;
+        private final long intervalMs;
+        private final CopyOnWriteArrayList<WeatherLocation> locations = new CopyOnWriteArrayList<>();
+        private final java.util.Set<String> unavailable = ConcurrentHashMap.newKeySet();
+        private final Map<String, Boolean> lastNotifiedAlert = new ConcurrentHashMap<>();
+
+        private WeatherMonitor(OpenWeatherClient openWeather, CentralNotifier notifier, long intervalMs) {
+            this.openWeather = openWeather;
+            this.notifier = notifier;
+            this.intervalMs = intervalMs;
+        }
+
+        private void replaceLocations(List<WeatherLocation> newLocations) {
+            locations.clear();
+            locations.addAll(newLocations);
+            List<String> activeKeys = new ArrayList<>();
+            for (WeatherLocation location : newLocations) activeKeys.add(key(location));
+            lastNotifiedAlert.keySet().retainAll(activeKeys);
+            unavailable.retainAll(activeKeys);
+        }
+
+        private List<WeatherLocation> getLocations() {
+            return new ArrayList<>(locations);
+        }
+
+        private void pollAll() {
+            List<WeatherLocation> snapshot = getLocations();
+            if (snapshot.isEmpty()) return;
+            if (apiKeyActual.isEmpty()) {
+                System.err.println("[WM_W] Imposible acceder al clima. Conexión con OpenWeather no disponible: falta la API key.");
+                return;
+            }
+            long started = System.currentTimeMillis();
+            for (WeatherLocation location : snapshot) {
+                try {
+                    WeatherReading reading = openWeather.currentWeather(location);
+                    System.out.printf(Locale.ROOT, "[WM_W] %s | %.1f C | %s | lluvia=%s | alerta=%s%n",
+                            location.displayName(), reading.temperatureC, reading.weatherMain,
+                            reading.rain ? "SI" : "NO", reading.adverse ? "SI" : "NO");
+                    if (unavailable.contains(key(location)) && notifier.reportAvailability(location, true)) unavailable.remove(key(location));
+                    updateAlertState(location, reading);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                } catch (Exception e) {
+                    if (!unavailable.contains(key(location)) && notifier.reportAvailability(location, false)) unavailable.add(key(location));
+                    System.err.println("[WM_W] Imposible acceder al clima para " + location.displayName()
+                            + ". Conexión con OpenWeather no disponible: " + e.getMessage()
+                            + ". Se conserva el ultimo estado conocido.");
+                }
+            }
+            long elapsed = System.currentTimeMillis() - started;
+            if (elapsed > intervalMs) {
+                System.err.println("[WM_W] Aviso: el ciclo de " + snapshot.size() + " ciudad(es) ha tardado "
+                        + elapsed + " ms; el siguiente ciclo empezara cuando termine el actual.");
+            }
+        }
+
+        private void updateAlertState(WeatherLocation location, WeatherReading reading) {
+            String key = key(location);
+            Boolean previous = lastNotifiedAlert.get(key);
+            if (reading.adverse) {
+                if (previous == null || !previous) {
+                    if (notifier.notify(location, reading, true)) lastNotifiedAlert.put(key, true);
+                }
+            } else if (previous == null || previous) {
+                // En el primer ciclo se envia tambien el estado favorable para que
+                // API_Central pueda reconciliar alertas antiguas tras un reinicio.
+                if (notifier.notify(location, reading, false)) lastNotifiedAlert.put(key, false);
+            }
+        }
+
+        private static String key(WeatherLocation location) {
+            return location.getQuery().trim().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    /** DTO persistido en config/cities.json. */
+    public static final class WeatherLocation {
+        private String query;
+        private String name;
+        private String country;
+        private String state;
+        private double latitude;
+        private double longitude;
+        private boolean coordinatesSet;
+
+        public WeatherLocation() { }
+
+        private WeatherLocation(String query, String name, String country, String state,
+                                double latitude, double longitude) {
+            this.query = query;
+            this.name = name;
+            this.country = country;
+            this.state = state;
+            this.latitude = latitude;
+            this.longitude = longitude;
+            this.coordinatesSet = Double.isFinite(latitude) && Double.isFinite(longitude);
+        }
+
+        public String getQuery() { return query; }
+        public void setQuery(String query) { this.query = query; }
+        public String getName() { return name; }
+        public void setName(String name) { this.name = name; }
+        public String getCountry() { return country; }
+        public void setCountry(String country) { this.country = country; }
+        public String getState() { return state; }
+        public void setState(String state) { this.state = state; }
+        public double getLatitude() { return latitude; }
+        public void setLatitude(double latitude) { this.latitude = latitude; this.coordinatesSet = true; }
+        public double getLongitude() { return longitude; }
+        public void setLongitude(double longitude) { this.longitude = longitude; this.coordinatesSet = true; }
+        public boolean isCoordinatesSet() { return coordinatesSet; }
+        public void setCoordinatesSet(boolean coordinatesSet) { this.coordinatesSet = coordinatesSet; }
+        public boolean hasCoordinates() {
+            return coordinatesSet && Double.isFinite(latitude) && Double.isFinite(longitude)
+                    && latitude >= -90.0 && latitude <= 90.0 && longitude >= -180.0 && longitude <= 180.0;
+        }
+        public String displayName() {
+            StringBuilder result = new StringBuilder(name == null || name.trim().isEmpty() ? query : name);
+            if (state != null && !state.trim().isEmpty()) result.append(", ").append(state);
+            if (country != null && !country.trim().isEmpty()) result.append(", ").append(country);
+            return result.toString();
+        }
+    }
+
+    private static final class WeatherReading {
+        private final double temperatureC;
+        private final String weatherMain;
+        private final String description;
+        private final boolean rain;
+        private final double rainMmLastHour;
+        private final boolean freezing;
+        private final boolean adverse;
+        private final String reason;
+        private final String observedAt;
+
+        private WeatherReading(double temperatureC, String weatherMain, String description,
+                               boolean rain, double rainMmLastHour, boolean freezing,
+                               boolean adverse, String reason, String observedAt) {
+            this.temperatureC = temperatureC;
+            this.weatherMain = weatherMain;
+            this.description = description;
+            this.rain = rain;
+            this.rainMmLastHour = rainMmLastHour;
+            this.freezing = freezing;
+            this.adverse = adverse;
+            this.reason = reason;
+            this.observedAt = observedAt;
+        }
+    }
+}
+```
 
 ## WM_WS/src/UiSupport.java
 
@@ -4712,7 +7378,7 @@ public final class WM_FO implements AutoCloseable {
 import java.awt.GraphicsEnvironment;
 import java.util.Locale;
 
-/** Decides whether a graphical interface can be used in this environment. */
+
 final class UiSupport {
 
     private UiSupport() { }
@@ -4732,19 +7398,23 @@ final class UiSupport {
         }
     }
 }
-
 ```
-
 
 ## WM_WS/src/WireProtocol.java
 
 ```java
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Base64;
 
 /**
  * Protocolo de tramas compartido por WM_Central, WM_WS_M y WM_WS_E.
@@ -4753,8 +7423,9 @@ import java.nio.charset.StandardCharsets;
  * LRC = XOR de todos los bytes de DATA.
  * Los bytes de control ENQ/ACK/NACK/EOT viajan sueltos (no forman trama).
  *
- * Al recibir una trama se responde con ACK si el LRC es correcto o NACK si no
- * lo es, lo que permite al emisor retransmitirla.
+ * Release 2: incluye cifrado simétrico autenticado AES-256-GCM sobre el campo DATA
+ * (formato "ENC#<iv_base64url>#<ciphertext_base64url>") para proteger el canal contra
+ * ataques MITM, garantizando confidencialidad e integridad con una clave única por WS.
  */
 public final class WireProtocol {
     public static final int ENQ = 0x05;
@@ -4763,6 +7434,10 @@ public final class WireProtocol {
     public static final int STX = 0x02;
     public static final int ETX = 0x03;
     public static final int EOT = 0x04;
+
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final int GCM_IV_BYTES = 12;
+    private static final int GCM_TAG_BITS = 128;
 
     private WireProtocol() { }
 
@@ -4789,6 +7464,11 @@ public final class WireProtocol {
             out.write(lrc);
             out.flush();
         }
+    }
+
+    /** Envía una trama cuyo contenido DATA va cifrado con AES-256-GCM. */
+    public static void enviarTramaCifrada(OutputStream out, String data, String claveBase64) throws IOException {
+        enviarTrama(out, cifrar(data, claveBase64));
     }
 
     /** Lee una trama completa; el primer byte (STX) todavía está por leer. */
@@ -4818,6 +7498,102 @@ public final class WireProtocol {
         return new String(payload, StandardCharsets.UTF_8);
     }
 
+    // ------------------------------------------------------------ Cifrado simétrico AES-256-GCM
+
+    /** Genera una clave simétrica aleatoria de 256 bits codificada en Base64URL. */
+    public static String generarClaveSimetrica() {
+        byte[] key = new byte[32];
+        RANDOM.nextBytes(key);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(key);
+    }
+
+    /** Calcula el hash SHA-256 en hexadecimal minúsculas de una cadena. */
+    public static String sha256Hex(String valor) throws IOException {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(valor.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) sb.append(String.format("%02x", b & 0xFF));
+            return sb.toString();
+        } catch (Exception e) {
+            throw new IOException("Error calculando SHA-256: " + e.getMessage(), e);
+        }
+    }
+
+    /** Convierte un hash SHA-256 hexadecimal (64 caracteres) en una clave AES-256 Base64URL. */
+    public static String claveDesdeHexSha256(String hexSha256) throws IOException {
+        if (hexSha256 == null || hexSha256.trim().length() != 64) {
+            throw new IOException("Hash SHA-256 inválido para derivar clave");
+        }
+        String limpio = hexSha256.trim();
+        byte[] bytes = new byte[32];
+        for (int i = 0; i < 32; i++) {
+            int hi = Character.digit(limpio.charAt(i * 2), 16);
+            int lo = Character.digit(limpio.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) throw new IOException("Carácter no hexadecimal en hash SHA-256");
+            bytes[i] = (byte) ((hi << 4) + lo);
+        }
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    public static boolean esTramaCifrada(String trama) {
+        return trama != null && trama.startsWith("ENC#");
+    }
+
+    /** Cifra un texto con AES-256-GCM y devuelve "ENC#<iv>#<ciphertext>". */
+    public static String cifrar(String textoPlano, String claveBase64) throws IOException {
+        if (textoPlano == null) throw new IOException("No se puede cifrar un mensaje nulo");
+        if (claveBase64 == null || claveBase64.trim().isEmpty()) {
+            throw new IOException("Falta la clave simétrica para cifrar");
+        }
+        try {
+            byte[] keyBytes = decodificarClave(claveBase64);
+            byte[] iv = new byte[GCM_IV_BYTES];
+            RANDOM.nextBytes(iv);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(keyBytes, "AES"),
+                    new GCMParameterSpec(GCM_TAG_BITS, iv));
+            byte[] encrypted = cipher.doFinal(textoPlano.getBytes(StandardCharsets.UTF_8));
+            Base64.Encoder enc = Base64.getUrlEncoder().withoutPadding();
+            return "ENC#" + enc.encodeToString(iv) + "#" + enc.encodeToString(encrypted);
+        } catch (Exception e) {
+            throw new IOException("Error cifrando trama AES-256-GCM: " + e.getMessage(), e);
+        }
+    }
+
+    /** Descifra una trama con formato "ENC#<iv>#<ciphertext>" usando AES-256-GCM. */
+    public static String descifrar(String tramaCifrada, String claveBase64) throws IOException {
+        if (!esTramaCifrada(tramaCifrada)) {
+            throw new IOException("Se esperaba una trama cifrada (ENC#...)");
+        }
+        if (claveBase64 == null || claveBase64.trim().isEmpty()) {
+            throw new IOException("Falta la clave simétrica para descifrar");
+        }
+        String[] partes = tramaCifrada.split("#", -1);
+        if (partes.length != 3) {
+            throw new IOException("Formato de trama cifrada inválido");
+        }
+        try {
+            byte[] keyBytes = decodificarClave(claveBase64);
+            Base64.Decoder dec = Base64.getUrlDecoder();
+            byte[] iv = dec.decode(partes[1]);
+            byte[] ciphertext = dec.decode(partes[2]);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(keyBytes, "AES"),
+                    new GCMParameterSpec(GCM_TAG_BITS, iv));
+            byte[] plain = cipher.doFinal(ciphertext);
+            return new String(plain, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            throw new IOException("No se pudo descifrar la trama (clave inválida o mensaje alterado): " + e.getMessage(), e);
+        }
+    }
+
+    private static byte[] decodificarClave(String claveBase64) throws Exception {
+        byte[] raw = Base64.getUrlDecoder().decode(claveBase64.trim());
+        if (raw.length == 32) return raw;
+        return MessageDigest.getInstance("SHA-256").digest(raw);
+    }
+
     private static int xor(byte[] bytes) {
         int value = 0;
         for (byte b : bytes) value ^= (b & 0xFF);
@@ -4828,13 +7604,12 @@ public final class WireProtocol {
         public BadLrcException(String message) { super(message); }
     }
 }
-
 ```
-
 
 ## WM_WS/src/WM_WS_E.java
 
 ```java
+import javax.swing.SwingUtilities;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
@@ -4851,23 +7626,13 @@ import java.nio.file.Paths;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.Scanner;
-import javax.swing.SwingUtilities;
 
 /**
- * WM_WS_E - Motor (engine) de una estación WS.
+ * WM_WS_E - Motor (engine) de una estación WS (Release 2).
  *
- * Se conecta al monitor WM_WS_M, que le entrega su identidad. A partir de ahí:
- *  - Responde cada segundo a la comprobación de salud (POLL) con su estado y telemetría.
- *  - Ejecuta las órdenes que le llegan del monitor (que las recibe de WM_Central o del
- *    menú local): iniciar/parar riego, bloquear y activar.
- *  - Acumula el agua suministrada y la persiste en disco para no perderla nunca.
- *  - Permite simular una avería (KO) o un motor que no responde con una tecla, para
- *    demostrar la resiliencia del sistema.
- *
- * Parámetros (argumentos o variables de entorno):
- *   ip-monitor    WM_MONITOR_HOST
- *   puerto-monitor WM_MONITOR_PORT
- *   [dir-estado]  WM_WS_STATE_DIR (por defecto "data")
+ * Recibe del monitor WM_WS_M su identidad y la clave de cifrado simétrico AES-256
+ * asignada por WM_Central. Cuando la clave simétrica está activa, cifra y descifra
+ * todas las tramas POLL/STATUS/CMD/KEY con AES-256-GCM.
  */
 public final class WM_WS_E {
 
@@ -4891,6 +7656,7 @@ public final class WM_WS_E {
     private volatile boolean averia;
     private volatile boolean sinRespuesta;
     private volatile Socket socketActual;
+    private volatile String claveSimetrica = "";
 
     private boolean bloqueada;
     private Riego activo;
@@ -4950,7 +7716,7 @@ public final class WM_WS_E {
 
     private void iniciar(boolean conConsola) {
         System.out.println("=================================================");
-        System.out.println(" WM_WS_E - MOTOR DE ESTACIÓN");
+        System.out.println(" WM_WS_E - MOTOR DE ESTACIÓN (RELEASE 2)");
         System.out.println("=================================================");
         System.out.println("Monitor .........: " + ipMonitor + ":" + puertoMonitor);
         System.out.println("Estado en disco .: " + directorioEstado);
@@ -4975,7 +7741,6 @@ public final class WM_WS_E {
         detener();
     }
 
-    /** Abre la conexión con el monitor y procesa sus tramas hasta que se pierda. */
     private void conectarYAtender() throws IOException {
         Socket s = new Socket();
         try {
@@ -5000,6 +7765,7 @@ public final class WM_WS_E {
             }
             idWs = idRecibido;
             ubicacion = URLDecoder.decode(datos[2], StandardCharsets.UTF_8.name());
+            claveSimetrica = datos.length >= 5 ? datos[4].trim() : "";
             WireProtocol.enviarControl(out, WireProtocol.ACK);
 
             if (!estadoCargado) cargarEstado();
@@ -5009,7 +7775,8 @@ public final class WM_WS_E {
             }
             socketActual = s;
             System.out.println("[MONITOR] Conectado. WS " + idWs + " (" + ubicacion + "), caudal "
-                    + fmt(caudalNominal) + " L/min. Agua acumulada: " + fmt(totalLitros) + " L.");
+                    + fmt(caudalNominal) + " L/min. Agua acumulada: " + fmt(totalLitros) + " L"
+                    + (!claveSimetrica.isEmpty() ? " [Cifrado AES-256-GCM activo]." : "."));
             imprimirEstado();
 
             leerTramas(in, out);
@@ -5021,17 +7788,26 @@ public final class WM_WS_E {
 
     private void leerTramas(InputStream in, OutputStream out) throws IOException {
         while (ejecutando) {
-            String trama;
+            String tramaBruta;
             try {
-                trama = WireProtocol.leerTrama(in);
+                tramaBruta = WireProtocol.leerTrama(in);
             } catch (SocketTimeoutException timeout) {
-                // Sin tráfico en este intervalo; el reloj comprueba la salud del enlace.
                 continue;
             }
 
-            if (trama.startsWith("POLL#")) {
+            String claveActual = claveSimetrica;
+            String trama = WireProtocol.esTramaCifrada(tramaBruta) && !claveActual.isEmpty()
+                    ? WireProtocol.descifrar(tramaBruta, claveActual)
+                    : tramaBruta;
+
+            if (trama.startsWith("KEY#")) {
+                String nuevaClave = trama.substring(4).trim();
+                claveSimetrica = nuevaClave;
+                WireProtocol.enviarControl(out, WireProtocol.ACK);
+                System.out.println("[SEGURIDAD] Clave simétrica AES-256 actualizada en el motor ("
+                        + (nuevaClave.isEmpty() ? "sin clave" : "activa") + ").");
+            } else if (trama.startsWith("POLL#")) {
                 String[] p = trama.split("#", -1);
-                boolean centralConectada = p.length > 1 && "1".equals(p[1]);
                 String ackCentral = p.length > 2 ? p[2].trim() : "";
                 synchronized (lock) {
                     ultimoPoll = System.currentTimeMillis();
@@ -5042,11 +7818,12 @@ public final class WM_WS_E {
                         guardar();
                     }
                 }
-                if (sinRespuesta) continue; // motor "colgado": no envía estado
-                if (averia) {
-                    WireProtocol.enviarTrama(out, "KO");
+                if (sinRespuesta) continue;
+                String respuesta = averia ? "KO" : construirEstado();
+                if (!claveActual.isEmpty()) {
+                    WireProtocol.enviarTramaCifrada(out, respuesta, claveActual);
                 } else {
-                    WireProtocol.enviarTrama(out, construirEstado());
+                    WireProtocol.enviarTrama(out, respuesta);
                 }
             } else if (trama.startsWith("CMD#")) {
                 WireProtocol.enviarControl(out, WireProtocol.ACK);
@@ -5057,7 +7834,6 @@ public final class WM_WS_E {
         }
     }
 
-    /** Texto de estado según el protocolo acordado con el monitor. */
     private String construirEstado() {
         synchronized (lock) {
             String estado;
@@ -5151,7 +7927,6 @@ public final class WM_WS_E {
         guardar();
     }
 
-    /** Finaliza el riego en curso y deja su resultado pendiente de confirmar por CENTRAL. */
     private void finalizar(String motivo) {
         if (activo == null) return;
         Riego r = activo;
@@ -5163,8 +7938,6 @@ public final class WM_WS_E {
                 + " s | Total acumulado: " + fmt(totalLitros) + " L");
         guardar();
     }
-
-    // ---------------------------------------------------------------- Reloj
 
     private void iniciarReloj() {
         Thread reloj = new Thread(() -> {
@@ -5217,8 +7990,6 @@ public final class WM_WS_E {
         System.err.println("[ESTADO] " + motivo + (teniaRiego ? " El riego en curso finaliza." : ""));
         imprimirEstado();
     }
-
-    // ---------------------------------------------------------------- Consola
 
     private void iniciarConsola() {
         Thread consola = new Thread(() -> {
@@ -5276,7 +8047,6 @@ public final class WM_WS_E {
         imprimirEstado();
     }
 
-    /** Fotografía del motor para la interfaz gráfica. */
     public VistaMotor vistaMotor() {
         synchronized (lock) {
             String estado;
@@ -5294,7 +8064,8 @@ public final class WM_WS_E {
 
             return new VistaMotor(idWs, ubicacion, caudalNominal, monitorConectado, averia,
                     sinRespuesta, bloqueada, estado, totalLitros, servicio, segundos,
-                    operario, idSolicitud, pendiente == null ? null : pendiente.idSolicitud);
+                    operario, idSolicitud, pendiente == null ? null : pendiente.idSolicitud,
+                    claveSimetrica != null && !claveSimetrica.isEmpty());
         }
     }
 
@@ -5315,14 +8086,11 @@ public final class WM_WS_E {
         }
     }
 
-    // ---------------------------------------------------------------- Persistencia
-
     private Path rutaEstado() {
         if (idWs <= 0) return null;
-        return Paths.get(directorioEstado, "ws_" + idWs + ".estado");
+        return Paths.get(directorioEstado, "ws_" + idWs + ".state");
     }
 
-    /** Carga el volumen acumulado y el último riego no confirmado tras un reinicio. */
     private void cargarEstado() {
         estadoCargado = true;
         Path ruta = rutaEstado();
@@ -5333,8 +8101,6 @@ public final class WM_WS_E {
             totalLitros = decimal(p.getProperty("total", "0"), 0);
             String activoRequest = p.getProperty("activeRequest", "").trim();
             if (!activoRequest.isEmpty()) {
-                // El motor cayó durante un riego: se conserva lo ya regado y se reporta
-                // como resultado final al recuperar la conexión.
                 long segundos = (long) decimal(p.getProperty("activeElapsed", "0"), 0);
                 double servicio = decimal(p.getProperty("activeService", "0"), 0);
                 try {
@@ -5367,7 +8133,6 @@ public final class WM_WS_E {
         }
     }
 
-    /** Guarda el estado en disco. Se invoca con el monitor de {@link #lock} tomado. */
     private void guardar() {
         Path ruta = rutaEstado();
         if (ruta == null) return;
@@ -5409,8 +8174,6 @@ public final class WM_WS_E {
         if (s != null) try { s.close(); } catch (IOException ignored) { }
     }
 
-    // ---------------------------------------------------------------- Utilidades
-
     private static String env(String nombre, String porDefecto) {
         String v = System.getenv(nombre);
         return v == null || v.trim().isEmpty() ? porDefecto : v;
@@ -5443,7 +8206,6 @@ public final class WM_WS_E {
         try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
     }
 
-    /** Datos del motor para la interfaz gráfica. */
     public static final class VistaMotor {
         public final int idWs;
         public final String ubicacion;
@@ -5459,11 +8221,13 @@ public final class WM_WS_E {
         public final int idOperario;
         public final String idSolicitud;
         public final String idSolicitudPendiente;
+        public final boolean cifradoActivo;
 
         VistaMotor(int idWs, String ubicacion, double caudalNominal, boolean monitorConectado,
                    boolean averia, boolean sinRespuesta, boolean bloqueada, String estado,
                    double litrosTotales, double litrosServicio, long segundos,
-                   int idOperario, String idSolicitud, String idSolicitudPendiente) {
+                   int idOperario, String idSolicitud, String idSolicitudPendiente,
+                   boolean cifradoActivo) {
             this.idWs = idWs;
             this.ubicacion = ubicacion;
             this.caudalNominal = caudalNominal;
@@ -5478,6 +8242,7 @@ public final class WM_WS_E {
             this.idOperario = idOperario;
             this.idSolicitud = idSolicitud;
             this.idSolicitudPendiente = idSolicitudPendiente;
+            this.cifradoActivo = cifradoActivo;
         }
     }
 
@@ -5513,13 +8278,16 @@ public final class WM_WS_E {
         }
     }
 }
-
 ```
-
 
 ## WM_WS/src/WM_WS_M.java
 
 ```java
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+import javax.swing.SwingUtilities;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
@@ -5529,43 +8297,43 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.util.Locale;
+import java.util.Properties;
 import java.util.Scanner;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import javax.swing.SwingUtilities;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * WM_WS_M - Monitor de una estación WS.
+ * WM_WS_M - Monitor de una estación WS (Release 2).
  *
  * Responsabilidades:
- *  - Autenticarse contra WM_Central mediante ENQ + HELLO y aceptar/rechazar el registro.
- *  - Mantener una sesión persistente con WM_Central y enviar cada segundo el estado
- *    y la telemetría de la estación (protocolo STX/DATA/ETX/LRC).
- *  - Escuchar a WM_WS_E (motor) en un puerto propio y comprobar su salud cada segundo.
- *    Si el motor no responde o responde KO, la estación pasa a FUGA (Leak, rojo).
- *  - Recibir de WM_Central las órdenes (iniciar/parar/bloquear/activar) y reenviarlas
- *    al motor.
- *  - Ofrecer un menú local para controlar la estación (riego manual, bloqueo, etc.).
- *
- * Parámetros (argumentos o variables de entorno):
- *   puerto-motor  WM_MONITOR_PORT
- *   ip-central    WM_CENTRAL_HOST
- *   puerto-central WM_CENTRAL_PORT
- *   id-ws         WM_WS_ID
- *   ubicacion     WM_WS_LOCATION
- *   caudal L/min  WM_WS_FLOW
- *   [intervalo]   WM_STATUS_INTERVAL_MS  (por defecto 1000)
+ *  - Conectarse por HTTPS a WM_Registry para darse de alta (PUT /api/registry/ws/{id}),
+ *    obtener su credencial de acceso y guardarla en disco, o darse de baja (DELETE).
+ *  - Autenticarse contra WM_Central sin exponer en claro los datos de identificación
+ *    (cifra AUTH#id#ubicacion#caudal con la clave derivada del hash SHA-256 de la
+ *    credencial emitida por WM_Registry) y recibir la clave simétrica AES-256 única.
+ *  - Entregar la clave simétrica al motor (WM_WS_E) y cifrar con AES-256-GCM todas
+ *    las tramas intercambiadas con WM_Central y con WM_WS_E.
+ *  - Si WM_Central revoca/restaura las claves de esta WS (KEY_REVOKED), la estación
+ *    queda fuera de servicio y espera a que el usuario pulse la opción de reautenticar
+ *    en el menú/GUI para obtener una nueva clave simétrica.
  */
 public final class WM_WS_M {
 
     private static final int TIMEOUT_CONEXION_CENTRAL_MS = 5_000;
     private static final int TIMEOUT_LECTURA_CENTRAL_MS = 8_000;
-    private static final int TIMEOUT_CONEXION_MOTOR_MS = 3_000;
     private static final long MOTOR_OBSOLETO_MS = 3_500L;
     private static final long SONDEO_MOTOR_MS = 700L;
 
@@ -5576,12 +8344,20 @@ public final class WM_WS_M {
     private final String ubicacion;
     private final double caudalNominal;
     private final long intervaloEstadoMs;
+    private final String urlRegistry;
+    private final Path ficheroCredencial;
 
     private final EnlaceMotor motor;
 
     private volatile boolean ejecutando = true;
     private volatile boolean centralConectada;
     private volatile String ultimoAckCentral = "";
+
+    // Seguridad Release 2.
+    private volatile String credencialRegistry = "";
+    private volatile String claveSimetrica = "";
+    private volatile boolean requiereReautenticacion;
+    private volatile String mensajeSeguridad = "Sin autenticar";
 
     private Socket socketCentral;
     private InputStream entradaCentral;
@@ -5591,7 +8367,8 @@ public final class WM_WS_M {
     private volatile String ultimoEstadoCentral = "";
 
     private WM_WS_M(int puertoMotor, String ipCentral, int puertoCentral, int idWs,
-                    String ubicacion, double caudalNominal, long intervaloEstadoMs) {
+                    String ubicacion, double caudalNominal, long intervaloEstadoMs,
+                    String urlRegistry, String dirEstado) {
         this.puertoMotor = puertoMotor;
         this.ipCentral = ipCentral;
         this.puertoCentral = puertoCentral;
@@ -5599,7 +8376,10 @@ public final class WM_WS_M {
         this.ubicacion = ubicacion;
         this.caudalNominal = caudalNominal;
         this.intervaloEstadoMs = Math.max(250L, intervaloEstadoMs);
+        this.urlRegistry = urlRegistry.endsWith("/") ? urlRegistry.substring(0, urlRegistry.length() - 1) : urlRegistry;
+        this.ficheroCredencial = Paths.get(dirEstado, "ws_" + idWs + ".cred");
         this.motor = new EnlaceMotor(this, puertoMotor);
+        cargarCredencialDisco();
     }
 
     public static void main(String[] args) {
@@ -5608,15 +8388,15 @@ public final class WM_WS_M {
             p = Parametros.cargar(args);
         } catch (IllegalArgumentException e) {
             System.err.println("Error de configuración: " + e.getMessage());
-            System.err.println("Uso: java WM_WS_M <puertoMotor> <ipCentral> <puertoCentral> <idWS> <ubicacion> <caudalLMin> [intervaloMs]");
+            System.err.println("Uso: java WM_WS_M <puertoMotor> <ipCentral> <puertoCentral> <idWS> <ubicacion> <caudalLMin> [intervaloMs] [urlRegistry]");
             System.err.println("También se admiten WM_MONITOR_PORT, WM_CENTRAL_HOST, WM_CENTRAL_PORT,");
-            System.err.println("WM_WS_ID, WM_WS_LOCATION, WM_WS_FLOW y WM_STATUS_INTERVAL_MS.");
+            System.err.println("WM_WS_ID, WM_WS_LOCATION, WM_WS_FLOW, WM_STATUS_INTERVAL_MS y WM_REGISTRY_URL.");
             System.exit(2);
             return;
         }
 
         WM_WS_M monitor = new WM_WS_M(p.puertoMotor, p.ipCentral, p.puertoCentral, p.idWs,
-                p.ubicacion, p.caudal, p.intervaloMs);
+                p.ubicacion, p.caudal, p.intervaloMs, p.urlRegistry, p.dirEstado);
         Runtime.getRuntime().addShutdownHook(new Thread(monitor::detener, "wm-ws-monitor-shutdown"));
 
         boolean graphical = false;
@@ -5634,30 +8414,42 @@ public final class WM_WS_M {
 
     private void iniciar(boolean conConsola) {
         System.out.println("=================================================");
-        System.out.println(" WM_WS_M - MONITOR DE ESTACIÓN");
+        System.out.println(" WM_WS_M - MONITOR DE ESTACIÓN (RELEASE 2)");
         System.out.println("=================================================");
         System.out.println("WS ID ...........: " + idWs);
         System.out.println("Ubicación .......: " + ubicacion);
         System.out.println("Caudal nominal ..: " + fmt(caudalNominal) + " L/min");
         System.out.println("Motor escuchando : puerto " + puertoMotor);
         System.out.println("WM_Central ......: " + ipCentral + ":" + puertoCentral);
-        System.out.println("Intervalo estado : " + intervaloEstadoMs + " ms");
+        System.out.println("WM_Registry .....: " + urlRegistry);
+        System.out.println("Credencial local : " + (tieneCredencial() ? "CARGADA" : "NO REGISTRADA (use opción 6)"));
         System.out.println("=================================================");
 
         motor.start();
         if (conConsola) iniciarConsola();
 
+        // Si se solicita auto-registro por entorno (útil en despliegues automatizados/Docker)
+        if (!tieneCredencial() && Boolean.parseBoolean(Parametros.env("WM_AUTO_REGISTER", "false"))) {
+            registrarEnRegistry();
+        }
+
         long siguiente = System.currentTimeMillis();
         while (ejecutando) {
             try {
-                if (socketCentral == null || socketCentral.isClosed()) {
-                    if (!conectarYAutenticar()) {
-                        // Credenciales rechazadas: no tiene sentido reintentar en bucle.
-                        if (ejecutando) dormir(3_000L);
-                        continue;
+                if (requiereReautenticacion) {
+                    cerrarSocketCentral();
+                } else if (!tieneCredencial()) {
+                    mensajeSeguridad = "Sin credencial: registre la WS en WM_Registry (opción 6)";
+                    cerrarSocketCentral();
+                } else {
+                    if (socketCentral == null || socketCentral.isClosed()) {
+                        if (!conectarYAutenticar()) {
+                            if (ejecutando) dormir(2_500L);
+                            continue;
+                        }
                     }
+                    enviarEstadoCentral();
                 }
-                enviarEstadoCentral();
             } catch (Exception e) {
                 desconectarCentral("Imposible conectar con WM_Central: " + mensajeCorto(e));
             }
@@ -5674,9 +8466,131 @@ public final class WM_WS_M {
         detener();
     }
 
-    // ---------------------------------------------------------------- Central
+    // ---------------------------------------------------------------- WM_Registry (HTTPS)
+
+    public boolean tieneCredencial() {
+        return credencialRegistry != null && !credencialRegistry.trim().isEmpty();
+    }
+
+    private void cargarCredencialDisco() {
+        String envCred = System.getenv("WM_WS_CREDENTIAL");
+        if (envCred != null && !envCred.trim().isEmpty()) {
+            credencialRegistry = envCred.trim();
+            mensajeSeguridad = "Credencial cargada por entorno";
+            return;
+        }
+        if (!Files.isRegularFile(ficheroCredencial)) return;
+        Properties p = new Properties();
+        try (InputStream in = Files.newInputStream(ficheroCredencial)) {
+            p.load(in);
+            String c = p.getProperty("credential", "").trim();
+            if (!c.isEmpty()) {
+                credencialRegistry = c;
+                mensajeSeguridad = "Credencial cargada de disco";
+            }
+        } catch (Exception e) {
+            System.err.println("[REGISTRY] No se pudo leer " + ficheroCredencial + ": " + mensajeCorto(e));
+        }
+    }
+
+    private void guardarCredencialDisco(String credencial) {
+        try {
+            if (ficheroCredencial.getParent() != null) Files.createDirectories(ficheroCredencial.getParent());
+            Properties p = new Properties();
+            p.setProperty("wsId", Integer.toString(idWs));
+            p.setProperty("location", ubicacion);
+            p.setProperty("credential", credencial == null ? "" : credencial);
+            try (OutputStream out = Files.newOutputStream(ficheroCredencial)) {
+                p.store(out, "Credencial de WM_Registry para WS " + idWs);
+            }
+        } catch (Exception e) {
+            System.err.println("[REGISTRY] No se pudo guardar la credencial en disco: " + mensajeCorto(e));
+        }
+    }
+
+    /**
+     * Se conecta por HTTPS a WM_Registry (PUT /api/registry/ws/{id}), registra la WS y
+     * guarda la credencial devuelta para autenticarse ante WM_Central.
+     */
+    public synchronized String registrarEnRegistry() {
+        String endpoint = urlRegistry + "/api/registry/ws/" + idWs;
+        String cuerpo = "{\"location\":\"" + escaparJson(ubicacion) + "\"}";
+        try {
+            RespuestaHttp resp = peticionHttps("PUT", endpoint, cuerpo);
+            if (resp.codigo != 200 && resp.codigo != 201) {
+                String err = extraerCampoJson(resp.cuerpo, "error");
+                String msg = "WM_Registry respondió HTTP " + resp.codigo + (err != null ? ": " + err : "");
+                mensajeSeguridad = msg;
+                System.err.println("[REGISTRY] " + msg);
+                return msg;
+            }
+            String cred = extraerCampoJson(resp.cuerpo, "credential");
+            if (cred == null || cred.trim().isEmpty()) {
+                String msg = "WM_Registry no devolvió el campo 'credential'.";
+                mensajeSeguridad = msg;
+                return msg;
+            }
+            this.credencialRegistry = cred.trim();
+            this.requiereReautenticacion = false;
+            this.claveSimetrica = "";
+            guardarCredencialDisco(this.credencialRegistry);
+            cerrarSocketCentral();
+            mensajeSeguridad = "Alta en WM_Registry completada; credencial recibida por HTTPS.";
+            System.out.println("[REGISTRY] " + mensajeSeguridad + " (token=" + acortarToken(this.credencialRegistry) + ")");
+            return null;
+        } catch (Exception e) {
+            String msg = "WM_Registry no responde (" + endpoint + "): " + mensajeCorto(e);
+            mensajeSeguridad = msg;
+            System.err.println("[REGISTRY] " + msg);
+            return msg;
+        }
+    }
+
+    /** Da de baja la estación en WM_Registry (DELETE /api/registry/ws/{id}). */
+    public synchronized String darDeBajaEnRegistry() {
+        String endpoint = urlRegistry + "/api/registry/ws/" + idWs;
+        try {
+            RespuestaHttp resp = peticionHttps("DELETE", endpoint, null);
+            if (resp.codigo != 200 && resp.codigo != 204) {
+                String err = extraerCampoJson(resp.cuerpo, "error");
+                return "WM_Registry respondió HTTP " + resp.codigo + (err != null ? ": " + err : "");
+            }
+            this.credencialRegistry = "";
+            this.claveSimetrica = "";
+            this.requiereReautenticacion = false;
+            try { Files.deleteIfExists(ficheroCredencial); } catch (IOException ignorada) { }
+            cerrarSocketCentral();
+            motor.actualizarClaveSimetrica("");
+            mensajeSeguridad = "WS dada de baja en WM_Registry; credenciales eliminadas.";
+            System.out.println("[REGISTRY] " + mensajeSeguridad);
+            return null;
+        } catch (Exception e) {
+            String msg = "Error al dar de baja en WM_Registry: " + mensajeCorto(e);
+            System.err.println("[REGISTRY] " + msg);
+            return msg;
+        }
+    }
+
+    /**
+     * Fuerza una nueva autenticación contra WM_Central usando la credencial actual
+     * (necesario cuando WM_Central revoca/restaura las claves de la WS).
+     */
+    public synchronized String reautenticarConCentral() {
+        if (!tieneCredencial()) {
+            return "No hay credencial local. Dé de alta la WS en WM_Registry primero.";
+        }
+        this.requiereReautenticacion = false;
+        this.claveSimetrica = "";
+        cerrarSocketCentral();
+        mensajeSeguridad = "Reautenticando con WM_Central para obtener nueva clave simétrica...";
+        System.out.println("[CENTRAL] " + mensajeSeguridad);
+        return null;
+    }
+
+    // ---------------------------------------------------------------- Central (Sockets cifrados)
 
     private boolean conectarYAutenticar() {
+        if (!tieneCredencial()) return false;
         Socket s = new Socket();
         try {
             s.connect(new InetSocketAddress(ipCentral, puertoCentral), TIMEOUT_CONEXION_CENTRAL_MS);
@@ -5691,27 +8605,56 @@ public final class WM_WS_M {
                 throw new IOException("WM_Central no aceptó la petición de sesión (código " + respuesta + ")");
             }
 
+            // Derivamos la clave de autenticación desde el SHA-256 de la credencial del Registry.
+            // Así los datos de identificación viajan cifrados con AES-256-GCM y nunca en claro.
+            String hashCredencial = WireProtocol.sha256Hex(credencialRegistry);
+            String claveCredencial = WireProtocol.claveDesdeHexSha256(hashCredencial);
+
             String ubicacionCodificada = URLEncoder.encode(ubicacion, StandardCharsets.UTF_8.name());
-            WireProtocol.enviarTrama(out, "HELLO#" + idWs + "#" + ubicacionCodificada + "#" + fmt(caudalNominal));
+            String payloadIdentificacion = "AUTH#" + idWs + "#" + ubicacionCodificada + "#" + fmt(caudalNominal);
+            String identificacionCifrada = WireProtocol.cifrar(payloadIdentificacion, claveCredencial);
+
+            WireProtocol.enviarTrama(out, "HELLO#" + idWs + "#" + identificacionCifrada);
             int ack = leerControl(in, TIMEOUT_LECTURA_CENTRAL_MS);
             if (ack != WireProtocol.ACK) throw new IOException("WM_Central no confirmó el HELLO (código " + ack + ")");
 
             String respuestaHello = WireProtocol.leerTrama(in);
             WireProtocol.enviarControl(out, WireProtocol.ACK);
             if (respuestaHello == null || !respuestaHello.startsWith("HELLO_OK#OK")) {
-                System.err.println("REGISTRO DENEGADO por WM_Central: " + respuestaHello);
-                System.err.println("La WS " + idWs + " no está autorizada. Revise WM_WS_ALLOWED_IDS en la central.");
+                String detalle = respuestaHello == null ? "Sin respuesta" : respuestaHello;
+                mensajeSeguridad = "Autenticación denegada por WM_Central: " + detalle;
+                System.err.println("[CENTRAL] " + mensajeSeguridad);
                 s.close();
-                ejecutando = false;
+                // Si la credencial caducó o la WS no está dada de alta, y se activó el
+                // registro automático, se reintenta el alta en WM_Registry.
+                if ((detalle.contains("TOKEN_CADUCADO") || detalle.contains("WS_NO_REGISTRADA_EN_REGISTRY"))
+                        && Boolean.parseBoolean(Parametros.env("WM_AUTO_REGISTER", "false"))) {
+                    System.err.println("[CENTRAL] Credencial caducada o inexistente; reintentando alta en WM_Registry...");
+                    registrarEnRegistry();
+                }
                 return false;
             }
+
+            // Extraemos y desciframos la clave simétrica única devuelta por WM_Central:
+            // HELLO_OK#OK#WS_<id>_REGISTRADA#ENC#<iv>#<ciphertext>
+            int idxEnc = respuestaHello.indexOf("#ENC#");
+            if (idxEnc < 0) {
+                s.close();
+                throw new IOException("WM_Central no entregó la clave simétrica cifrada en HELLO_OK");
+            }
+            String tramaClave = respuestaHello.substring(idxEnc + 1);
+            String nuevaClaveSimetrica = WireProtocol.descifrar(tramaClave, claveCredencial);
 
             socketCentral = s;
             entradaCentral = in;
             salidaCentral = out;
+            claveSimetrica = nuevaClaveSimetrica;
             centralConectada = true;
+            requiereReautenticacion = false;
             ultimoEstadoCentral = "";
-            System.out.println("[CENTRAL] Sesión autenticada: " + respuestaHello);
+            motor.actualizarClaveSimetrica(nuevaClaveSimetrica);
+            mensajeSeguridad = "Autenticada · Clave AES-256 activa (" + acortarToken(nuevaClaveSimetrica) + ")";
+            System.out.println("[CENTRAL] Sesión autenticada y clave simétrica recibida para WS " + idWs + ".");
             return true;
         } catch (Exception e) {
             try { s.close(); } catch (IOException ignored) { }
@@ -5721,25 +8664,38 @@ public final class WM_WS_M {
     }
 
     private void enviarEstadoCentral() throws IOException {
+        if (claveSimetrica == null || claveSimetrica.isEmpty()) {
+            throw new IOException("No hay clave simétrica activa");
+        }
         EstadoMotor estado = motor.estadoParaCentral();
         String idSolicitud = estado.idSolicitud == null ? "" : estado.idSolicitud;
-        String trama = "STATUS#" + estado.estado + "#" + fmt(estado.caudal) + "#" + fmt(estado.volumen)
+        String tramaPlana = "STATUS#" + estado.estado + "#" + fmt(estado.caudal) + "#" + fmt(estado.volumen)
                 + "#" + estado.segundos + "#" + idSolicitud + "#" + estado.operario;
-        WireProtocol.enviarTrama(salidaCentral, trama);
+        WireProtocol.enviarTramaCifrada(salidaCentral, tramaPlana, claveSimetrica);
 
         int ack = leerControl(entradaCentral, TIMEOUT_LECTURA_CENTRAL_MS);
         if (ack != WireProtocol.ACK) {
             throw new IOException("WM_Central no confirmó la trama de estado (código " + ack + ")");
         }
-        String respuesta = WireProtocol.leerTrama(entradaCentral);
+        String tramaRespuesta = WireProtocol.leerTrama(entradaCentral);
         WireProtocol.enviarControl(salidaCentral, WireProtocol.ACK);
-        centralConectada = true;
 
+        String respuesta;
+        try {
+            respuesta = WireProtocol.descifrar(tramaRespuesta, claveSimetrica);
+        } catch (IOException e) {
+            mensajeSeguridad = "Mensajes con WM_Central no comprensibles (clave simétrica no válida): " + mensajeCorto(e);
+            System.err.println("[SEGURIDAD] " + mensajeSeguridad);
+            throw e;
+        }
+
+        if (respuesta != null && (respuesta.contains("KEY_REVOKED") || respuesta.contains("KEY_INVALID"))) {
+            manejarClaveRevocadaPorCentral();
+            return;
+        }
+
+        centralConectada = true;
         if (respuesta != null && respuesta.startsWith("ACK#STATUS#OK")) {
-            // Sólo se confirma al motor el informe FINAL de un servicio. Si se confirmara
-            // también mientras la estación está REGANDO, el motor borraría su informe
-            // final antes de que CENTRAL llegue a observar la transición a disponible y
-            // el riego se cerraría como fallido por timeout.
             if (!idSolicitud.isEmpty() && !"REGANDO".equals(estado.estado)) {
                 ultimoAckCentral = idSolicitud;
             }
@@ -5748,11 +8704,16 @@ public final class WM_WS_M {
         procesarComandosCentral(respuesta);
     }
 
-    /**
-     * WM_Central adjunta las órdenes pendientes a la respuesta de cada STATUS:
-     *   ACK#STATUS#OK#CMD#TIPO|idSolicitud|operario|duracion#CMD#TIPO...
-     * Se reenvían al motor sin bloquear el envío de estados.
-     */
+    private void manejarClaveRevocadaPorCentral() {
+        requiereReautenticacion = true;
+        claveSimetrica = "";
+        centralConectada = false;
+        mensajeSeguridad = "CLAVE REVOCADA por WM_Central. Estación fuera de servicio; pulse 'Reautenticar en Central'.";
+        System.err.println("[SEGURIDAD] " + mensajeSeguridad);
+        motor.encolarComando("BLOCK_WS|KEY-REVOKED-" + UUID.randomUUID() + "|0|0");
+        cerrarSocketCentral();
+    }
+
     private void procesarComandosCentral(String respuesta) {
         if (respuesta == null) return;
         String[] partes = respuesta.split("#", -1);
@@ -5761,7 +8722,7 @@ public final class WM_WS_M {
                 String comando = partes[i + 1];
                 if (!comando.trim().isEmpty()) {
                     motor.encolarComando(comando);
-                    System.out.println("[CENTRAL] Orden recibida: " + comando);
+                    System.out.println("[CENTRAL] Orden cifrada recibida y descifrada: " + comando);
                 }
             }
         }
@@ -5787,6 +8748,7 @@ public final class WM_WS_M {
         socketCentral = null;
         entradaCentral = null;
         salidaCentral = null;
+        centralConectada = false;
         if (s != null) try { s.close(); } catch (IOException ignored) { }
     }
 
@@ -5798,18 +8760,38 @@ public final class WM_WS_M {
             while (ejecutando) {
                 try {
                     System.out.println();
-                    System.out.println("--- MENÚ WM_WS (monitor) ---");
+                    System.out.println("--- MENÚ WM_WS_M (monitor - Release 2) ---");
                     System.out.println("1. Iniciar riego local | 2. Bloquear WS | 3. Activar WS");
-                    System.out.println("4. Parar riego        | 5. Ver estado | 0. Salir");
+                    System.out.println("4. Parar riego         | 5. Ver estado");
+                    System.out.println("6. Alta en WM_Registry (HTTPS) | 7. Reautenticar en WM_Central");
+                    System.out.println("8. Baja en WM_Registry (HTTPS) | 0. Salir");
                     System.out.print("Opción: ");
                     if (!in.hasNextLine()) return;
                     String opcion = in.nextLine().trim();
                     switch (opcion) {
                         case "1": iniciarRiegoLocal(in); break;
-                        case "2": enviarComandoLocal("BLOCK_WS", 0); break;
-                        case "3": enviarComandoLocal("ACTIVATE_WS", 0); break;
-                        case "4": enviarComandoLocal("STOP_IRRIGATION", 0); break;
+                        case "2": enviarComandoLocal("BLOCK_WS"); break;
+                        case "3": enviarComandoLocal("ACTIVATE_WS"); break;
+                        case "4": enviarComandoLocal("STOP_IRRIGATION"); break;
                         case "5": imprimirEstadoForzado(); break;
+                        case "6":
+                            String errAlta = registrarEnRegistry();
+                            System.out.println(errAlta == null
+                                    ? "Alta en WM_Registry completada; conectando con WM_Central..."
+                                    : "Fallo en alta: " + errAlta);
+                            break;
+                        case "7":
+                            String errReauth = reautenticarConCentral();
+                            System.out.println(errReauth == null
+                                    ? "Reautenticación solicitada."
+                                    : errReauth);
+                            break;
+                        case "8":
+                            String errBaja = darDeBajaEnRegistry();
+                            System.out.println(errBaja == null
+                                    ? "WS dada de baja correctamente en WM_Registry."
+                                    : "Fallo en baja: " + errBaja);
+                            break;
                         case "0":
                             System.out.println("Cerrando monitor...");
                             ejecutando = false;
@@ -5826,14 +8808,6 @@ public final class WM_WS_M {
     }
 
     private void iniciarRiegoLocal(Scanner in) {
-        if (!centralConectada) {
-            System.out.println("No se puede iniciar un riego: Imposible conectar con WM_Central.");
-            return;
-        }
-        if (!motor.estaDisponible()) {
-            System.out.println("No se puede iniciar un riego: la estación está Averiada (motor no disponible).");
-            return;
-        }
         System.out.print("Duración del riego en segundos (1-86400): ");
         if (!in.hasNextLine()) return;
         int duracion;
@@ -5843,27 +8817,24 @@ public final class WM_WS_M {
             System.out.println("Duración no válida.");
             return;
         }
-        if (duracion < 1 || duracion > 86400) {
-            System.out.println("La duración debe estar entre 1 y 86400 segundos.");
-            return;
-        }
-        String idSolicitud = "LOCAL-" + UUID.randomUUID();
-        motor.encolarComando("START_IRRIGATION|" + idSolicitud + "|0|" + duracion);
-        System.out.println("Solicitud de riego local enviada al motor.");
+        String err = solicitarRiegoLocal(duracion);
+        System.out.println(err == null ? "Solicitud de riego local enviada al motor." : err);
     }
 
-    private void enviarComandoLocal(String tipo, int operario) {
+    private void enviarComandoLocal(String tipo) {
         String error = enviarComandoMonitor(tipo);
         System.out.println(error == null ? "Orden " + tipo + " enviada al motor." : error);
     }
 
-    /** Inicia un riego local sin usar la consola. Devuelve null si se encoló correctamente. */
     public String solicitarRiegoLocal(int duracion) {
+        if (requiereReautenticacion) {
+            return "No se puede iniciar un riego: clave simétrica revocada por WM_Central. Reautentique la WS.";
+        }
         if (!centralConectada) {
             return "No se puede iniciar un riego: Imposible conectar con WM_Central.";
         }
         if (!motor.estaDisponible()) {
-            return "No se puede iniciar un riego: la estación está Averiada (motor no disponible).";
+            return "No se puede iniciar un riego: la estación no está disponible (averiada o bloqueada).";
         }
         if (duracion < 1 || duracion > 86400) {
             return "La duración debe estar entre 1 y 86400 segundos.";
@@ -5872,22 +8843,26 @@ public final class WM_WS_M {
         return null;
     }
 
-    /** Encola una orden local (BLOCK_WS, ACTIVATE_WS o STOP_IRRIGATION). */
     public String enviarComandoMonitor(String tipo) {
         if (!motor.estaConectado()) {
             return "No se puede enviar la orden: el motor no está conectado.";
+        }
+        if ("ACTIVATE_WS".equals(tipo) && requiereReautenticacion) {
+            return "La clave simétrica fue revocada por WM_Central. Pulse 'Reautenticar en Central' primero.";
         }
         motor.encolarComando(tipo + "|LOCAL-" + UUID.randomUUID() + "|0|0");
         return null;
     }
 
-    /** Fotografía del estado para la interfaz gráfica. */
     public VistaMonitor vistaMonitor() {
         EstadoMotor estado = motor.estadoParaCentral();
         return new VistaMonitor(idWs, ubicacion, caudalNominal, centralConectada,
                 motor.estaConectado(), motor.sinRespuesta(), estado.estado,
                 estado.caudal, estado.volumen, estado.segundos,
-                estado.idSolicitud, estado.operario, ultimoAckCentral);
+                estado.idSolicitud, estado.operario, ultimoAckCentral,
+                urlRegistry, tieneCredencial(),
+                claveSimetrica != null && !claveSimetrica.isEmpty(),
+                requiereReautenticacion, mensajeSeguridad);
     }
 
     // ---------------------------------------------------------------- Panel
@@ -5897,9 +8872,11 @@ public final class WM_WS_M {
         String motorTxt = motor.estaConectado()
                 ? (motor.sinRespuesta() ? "SIN RESPUESTA" : "OK")
                 : "DESCONECTADO";
+        String segTxt = requiereReautenticacion ? "CLAVE_REVOCADA"
+                : (claveSimetrica != null && !claveSimetrica.isEmpty() ? "AES-256" : "SIN_CLAVE");
         String linea = String.format(Locale.ROOT,
-                "WS %d [%s] | CENTRAL: %s | MOTOR: %s | ESTADO: %s | Caudal: %s L/min | Agua: %s L%s",
-                idWs, ubicacion, centralConectada ? "CONECTADA" : "SIN CONEXIÓN", motorTxt,
+                "WS %d [%s] | CENTRAL: %s (%s) | MOTOR: %s | ESTADO: %s | Caudal: %s L/min | Agua: %s L%s",
+                idWs, ubicacion, centralConectada ? "CONECTADA" : "SIN CONEXIÓN", segTxt, motorTxt,
                 etiquetaEstado(e.estado), fmt(e.caudal), fmt(e.volumen),
                 e.operario > 0 ? " | Operario: " + e.operario : "");
         if (!linea.equals(ultimaLineaEstado)) {
@@ -5931,6 +8908,60 @@ public final class WM_WS_M {
         cerrarSocketCentral();
     }
 
+    // ---------------------------------------------------------------- Cliente HTTPS Registry
+
+    private static final class RespuestaHttp {
+        final int codigo;
+        final String cuerpo;
+        RespuestaHttp(int codigo, String cuerpo) {
+            this.codigo = codigo;
+            this.cuerpo = cuerpo == null ? "" : cuerpo;
+        }
+    }
+
+    private RespuestaHttp peticionHttps(String metodo, String url, String cuerpoJson) throws Exception {
+        HttpsURLConnection conn = (HttpsURLConnection) URI.create(url).toURL().openConnection();
+        if (tieneCredencial()) conn.setRequestProperty("Authorization", "Bearer " + credencialRegistry);
+        conn.setRequestMethod(metodo);
+        conn.setConnectTimeout(6_000);
+        conn.setReadTimeout(8_000);
+        conn.setRequestProperty("Accept", "application/json");
+        if (cuerpoJson != null) {
+            byte[] bytes = cuerpoJson.getBytes(StandardCharsets.UTF_8);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(bytes);
+            }
+        }
+        int code = conn.getResponseCode();
+        InputStream stream = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
+        String resp = "";
+        if (stream != null) {
+            try (InputStream in = stream) {
+                resp = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            }
+        }
+        return new RespuestaHttp(code, resp);
+    }
+
+    private static String extraerCampoJson(String json, String campo) {
+        if (json == null || campo == null) return null;
+        Pattern p = Pattern.compile("\"" + Pattern.quote(campo) + "\"\\s*:\\s*\"([^\"]*)\"");
+        Matcher m = p.matcher(json);
+        return m.find() ? m.group(1) : null;
+    }
+
+    private static String escaparJson(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"");
+    }
+
+    private static String acortarToken(String t) {
+        if (t == null || t.length() <= 10) return t == null ? "-" : t;
+        return t.substring(0, 6) + "..." + t.substring(t.length() - 4);
+    }
+
     // ---------------------------------------------------------------- Utilidades
 
     private static int leerControl(InputStream in, int timeoutMs) throws IOException {
@@ -5941,7 +8972,6 @@ public final class WM_WS_M {
             if (b == WireProtocol.ACK || b == WireProtocol.NACK || b == WireProtocol.ENQ || b == WireProtocol.EOT) {
                 return b;
             }
-            // Ignora cualquier byte residual que no sea de control.
         }
         throw new SocketTimeoutException("Tiempo de espera agotado leyendo un byte de control");
     }
@@ -5965,7 +8995,6 @@ public final class WM_WS_M {
 
     // ---------------------------------------------------------------- Motor
 
-    /** Datos de la estación para la interfaz gráfica del monitor. */
     public static final class VistaMonitor {
         public final int idWs;
         public final String ubicacion;
@@ -5980,11 +9009,18 @@ public final class WM_WS_M {
         public final String idSolicitud;
         public final int idOperario;
         public final String ultimoAckCentral;
+        public final String urlRegistry;
+        public final boolean tieneCredencial;
+        public final boolean cifradoActivo;
+        public final boolean claveRevocada;
+        public final String mensajeSeguridad;
 
         VistaMonitor(int idWs, String ubicacion, double caudalNominal, boolean centralConectada,
-                    boolean motorConectado, boolean motorSinRespuesta, String estadoMotor,
-                    double caudalLMin, double litros, long segundos,
-                    String idSolicitud, int idOperario, String ultimoAckCentral) {
+                     boolean motorConectado, boolean motorSinRespuesta, String estadoMotor,
+                     double caudalLMin, double litros, long segundos,
+                     String idSolicitud, int idOperario, String ultimoAckCentral,
+                     String urlRegistry, boolean tieneCredencial, boolean cifradoActivo,
+                     boolean claveRevocada, String mensajeSeguridad) {
             this.idWs = idWs;
             this.ubicacion = ubicacion;
             this.caudalNominal = caudalNominal;
@@ -5998,10 +9034,14 @@ public final class WM_WS_M {
             this.idSolicitud = idSolicitud;
             this.idOperario = idOperario;
             this.ultimoAckCentral = ultimoAckCentral;
+            this.urlRegistry = urlRegistry;
+            this.tieneCredencial = tieneCredencial;
+            this.cifradoActivo = cifradoActivo;
+            this.claveRevocada = claveRevocada;
+            this.mensajeSeguridad = mensajeSeguridad;
         }
     }
 
-    /** Estado agregado que se envía a WM_Central. */
     static final class EstadoMotor {
         String estado = "FUGA";
         double caudal;
@@ -6012,8 +9052,9 @@ public final class WM_WS_M {
     }
 
     /**
-     * Enlace con WM_WS_E. Mantiene una única conexión, le hace POLL cada segundo,
-     * recibe su estado y le reenvía las órdenes de WM_Central o del menú local.
+     * Enlace con WM_WS_E. Le entrega la identidad y la clave simétrica recibida de
+     * WM_Central; cuando hay clave simétrica activa, cifra con AES-256-GCM todas las
+     * tramas CMD y POLL/STATUS hacia y desde el motor.
      */
     static final class EnlaceMotor extends Thread {
         private final WM_WS_M monitor;
@@ -6026,6 +9067,8 @@ public final class WM_WS_M {
         private volatile long ultimoMensaje;
         private volatile String ultimoAckCentral = "";
         private volatile boolean centralConectada;
+        private volatile String claveSimetricaMotor = "";
+        private volatile boolean clavePendienteEnviar;
 
         private volatile String estado = "FUGA";
         private volatile double caudal;
@@ -6048,6 +9091,11 @@ public final class WM_WS_M {
             if (comando != null && !comando.trim().isEmpty()) comandos.offer(comando);
         }
 
+        void actualizarClaveSimetrica(String nuevaClave) {
+            this.claveSimetricaMotor = nuevaClave == null ? "" : nuevaClave.trim();
+            this.clavePendienteEnviar = true;
+        }
+
         void confirmarConCentral(String idSolicitud, boolean online) {
             this.ultimoAckCentral = idSolicitud == null ? "" : idSolicitud;
             this.centralConectada = online;
@@ -6062,7 +9110,6 @@ public final class WM_WS_M {
             boolean motorCaido = !conectado || sinRespuesta() || "FUGA".equals(estado) ||
                     System.currentTimeMillis() - ultimoMensaje > MOTOR_OBSOLETO_MS;
             if (motorCaido) {
-                // La telemetría se conserva para poder informar del volumen ya regado.
                 e.estado = "FUGA";
                 e.caudal = 0;
                 e.volumen = volumen;
@@ -6085,7 +9132,7 @@ public final class WM_WS_M {
             try {
                 servidor = new ServerSocket();
                 servidor.setReuseAddress(true);
-                servidor.bind(new java.net.InetSocketAddress(puerto));
+                servidor.bind(new InetSocketAddress(Parametros.env("WM_MOTOR_BIND", "0.0.0.0"), puerto));
             } catch (IOException e) {
                 System.err.println("[MOTOR] No se pudo abrir el puerto " + puerto + ": " + e.getMessage());
                 activo = false;
@@ -6109,6 +9156,7 @@ public final class WM_WS_M {
 
         private void atenderMotor(Socket s) {
             socketActual = s;
+            String claveActivaEnMotor = "";
             try {
                 s.setKeepAlive(true);
                 s.setSoTimeout((int) Math.max(MOTOR_OBSOLETO_MS, SONDEO_MOTOR_MS + 1_500));
@@ -6116,20 +9164,44 @@ public final class WM_WS_M {
                 OutputStream out = new BufferedOutputStream(s.getOutputStream());
 
                 String ubicacion = URLEncoder.encode(monitor.ubicacion, StandardCharsets.UTF_8.name());
-                WireProtocol.enviarTrama(out, "ID#" + monitor.idWs + "#" + ubicacion + "#" + fmt(monitor.caudalNominal));
+                String claveInicial = claveSimetricaMotor;
+                WireProtocol.enviarTrama(out, "ID#" + monitor.idWs + "#" + ubicacion + "#" + fmt(monitor.caudalNominal)
+                        + "#" + (claveInicial == null ? "" : claveInicial));
                 int ack = in.read();
                 if (ack != WireProtocol.ACK) throw new IOException("El motor no confirmó la identificación (código " + ack + ")");
-                System.out.println("[MOTOR] WM_WS_E identificado correctamente.");
+                claveActivaEnMotor = claveInicial == null ? "" : claveInicial;
+                clavePendienteEnviar = false;
+                System.out.println("[MOTOR] WM_WS_E identificado correctamente"
+                        + (!claveActivaEnMotor.isEmpty() ? " (canal motor cifrado AES-256-GCM)." : "."));
 
                 conectado = true;
                 sinRespuesta = false;
                 ultimoMensaje = System.currentTimeMillis();
 
                 while (activo && !s.isClosed()) {
-                    // 1) Órdenes pendientes (central o menú local).
+                    // Si la central entregó o rotó la clave simétrica, se actualiza en el motor.
+                    if (clavePendienteEnviar) {
+                        String nueva = claveSimetricaMotor;
+                        String tramaKey = "KEY#" + (nueva == null ? "" : nueva);
+                        if (!claveActivaEnMotor.isEmpty()) {
+                            tramaKey = WireProtocol.cifrar(tramaKey, claveActivaEnMotor);
+                        }
+                        WireProtocol.enviarTrama(out, tramaKey);
+                        int ck = in.read();
+                        if (ck != WireProtocol.ACK) {
+                            throw new IOException("El motor no confirmó la actualización de clave simétrica");
+                        }
+                        claveActivaEnMotor = nueva == null ? "" : nueva;
+                        clavePendienteEnviar = false;
+                    }
+
                     String comando = comandos.poll(SONDEO_MOTOR_MS, TimeUnit.MILLISECONDS);
                     if (comando != null) {
-                        WireProtocol.enviarTrama(out, "CMD#" + comando);
+                        String tramaCmd = "CMD#" + comando;
+                        if (!claveActivaEnMotor.isEmpty()) {
+                            tramaCmd = WireProtocol.cifrar(tramaCmd, claveActivaEnMotor);
+                        }
+                        WireProtocol.enviarTrama(out, tramaCmd);
                         int c = in.read();
                         if (c == WireProtocol.NACK) {
                             comandos.offer(comando);
@@ -6138,21 +9210,23 @@ public final class WM_WS_M {
                         }
                     }
 
-                    // 2) Comprobación de salud + estado. POLL/STATUS es una
-                    // petición-respuesta: el LRC protege la trama y no se envía ACK
-                    // adicional (evita desincronizar el flujo de bytes).
-                    WireProtocol.enviarTrama(out, "POLL#" + (centralConectada ? "1" : "0") + "#" + nz(ultimoAckCentral));
+                    String tramaPoll = "POLL#" + (centralConectada ? "1" : "0") + "#" + nz(ultimoAckCentral);
+                    if (!claveActivaEnMotor.isEmpty()) {
+                        tramaPoll = WireProtocol.cifrar(tramaPoll, claveActivaEnMotor);
+                    }
+                    WireProtocol.enviarTrama(out, tramaPoll);
 
                     try {
-                        String respuesta = WireProtocol.leerTrama(in);
+                        String respuestaBruta = WireProtocol.leerTrama(in);
+                        String respuesta = WireProtocol.esTramaCifrada(respuestaBruta) && !claveActivaEnMotor.isEmpty()
+                                ? WireProtocol.descifrar(respuestaBruta, claveActivaEnMotor)
+                                : respuestaBruta;
                         if ("KO".equals(respuesta)) {
                             marcarCaida();
                         } else {
                             procesarEstado(respuesta);
                         }
                     } catch (SocketTimeoutException timeout) {
-                        // El motor no ha respondido al POLL: se mantiene el enlace, pero
-                        // desde este momento la estación se considera averiada.
                         marcarCaida();
                     }
                 }
@@ -6229,9 +9303,13 @@ public final class WM_WS_M {
         String ubicacion;
         double caudal;
         long intervaloMs = 1_000L;
+        String urlRegistry;
+        String dirEstado;
 
         static Parametros cargar(String[] args) {
             Parametros p = new Parametros();
+            p.urlRegistry = env("WM_REGISTRY_URL", "https://localhost:8443").trim();
+            p.dirEstado = env("WM_WS_STATE_DIR", "data").trim();
             if (args.length >= 6) {
                 p.puertoMotor = entero(args[0], "puerto del motor");
                 p.ipCentral = args[1].trim();
@@ -6240,12 +9318,13 @@ public final class WM_WS_M {
                 p.ubicacion = args[4].trim();
                 p.caudal = decimal(args[5], "caudal");
                 if (args.length >= 7) p.intervaloMs = entero(args[6], "intervalo de estado");
+                if (args.length >= 8) p.urlRegistry = args[7].trim();
             } else {
                 p.puertoMotor = entero(env("WM_MONITOR_PORT", "6000"), "WM_MONITOR_PORT");
                 p.ipCentral = env("WM_CENTRAL_HOST", "localhost").trim();
                 p.puertoCentral = entero(env("WM_CENTRAL_PORT", "5000"), "WM_CENTRAL_PORT");
                 p.idWs = entero(env("WM_WS_ID", "1"), "WM_WS_ID");
-                p.ubicacion = env("WM_WS_LOCATION", "Jardín principal").trim();
+                p.ubicacion = env("WM_WS_LOCATION", "Alicante, ES").trim();
                 p.caudal = decimal(env("WM_WS_FLOW", "10.0"), "WM_WS_FLOW");
                 p.intervaloMs = entero(env("WM_STATUS_INTERVAL_MS", "1000"), "WM_STATUS_INTERVAL_MS");
             }
@@ -6260,7 +9339,7 @@ public final class WM_WS_M {
             return p;
         }
 
-        private static String env(String nombre, String porDefecto) {
+        static String env(String nombre, String porDefecto) {
             String v = System.getenv(nombre);
             return v == null || v.trim().isEmpty() ? porDefecto : v;
         }
@@ -6281,9 +9360,7 @@ public final class WM_WS_M {
         }
     }
 }
-
 ```
-
 
 ## WM_WS/src/WSEngineFrame.java
 
@@ -6312,11 +9389,7 @@ import java.awt.event.WindowEvent;
 import java.util.Locale;
 
 /**
- * Interfaz gráfica de WM_WS_E (motor de la estación).
- *
- * Muestra el estado real del motor, el volumen acumulado y el informe pendiente,
- * y permite simular una avería KO o un motor sin respuesta para demostrar la
- * resiliencia del sistema sin usar la consola.
+ * Interfaz gráfica de WM_WS_E (motor de la estación - Release 2).
  */
 final class WSEngineFrame extends JFrame {
 
@@ -6348,7 +9421,7 @@ final class WSEngineFrame extends JFrame {
     private boolean parpadeo;
 
     WSEngineFrame(WM_WS_E motor) {
-        super("WM_WS_E - Motor de estación");
+        super("WM_WS_E (Release 2) - Motor de estación");
         this.motor = motor;
 
         setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
@@ -6384,8 +9457,8 @@ final class WSEngineFrame extends JFrame {
         panel.setBackground(FONDO_PANEL);
         panel.setBorder(new EmptyBorder(12, 18, 12, 18));
 
-        JLabel titulo = new JLabel("WM_WS_E - Motor de estación");
-        titulo.setFont(new Font("SansSerif", Font.BOLD, 22));
+        JLabel titulo = new JLabel("WM_WS_E · Motor de estación (Release 2)");
+        titulo.setFont(new Font("SansSerif", Font.BOLD, 21));
         titulo.setForeground(TEXTO);
 
         etiquetaCabecera.setFont(new Font("SansSerif", Font.PLAIN, 12));
@@ -6500,6 +9573,7 @@ final class WSEngineFrame extends JFrame {
         etiquetaPendiente.setText(vista.idSolicitudPendiente == null ? " "
                 : "Informe final pendiente de confirmar: " + vista.idSolicitudPendiente);
         etiquetaEnlace.setText("MONITOR: " + (vista.monitorConectado ? "conectado" : "desconectado")
+                + "   ·   Cifrado: " + (vista.cifradoActivo ? "AES-256-GCM" : "en espera")
                 + "   ·   KO: " + (vista.averia ? "SÍ" : "no")
                 + "   ·   Sin respuesta: " + (vista.sinRespuesta ? "SÍ" : "no"));
         etiquetaEnlace.setForeground(vista.monitorConectado && !vista.averia && !vista.sinRespuesta
@@ -6507,7 +9581,7 @@ final class WSEngineFrame extends JFrame {
 
         botonAveria.setText(vista.averia ? "Resolver avería KO" : "Simular avería KO");
         botonSinRespuesta.setText(vista.sinRespuesta ? "Restablecer respuesta" : "Motor sin respuesta");
-        etiquetaMensaje.setText("Volumen persistido en disco; no se pierde al reiniciar el motor.");
+        etiquetaMensaje.setText("Volumen persistido en disco; canal cifrado con clave simétrica de la WS.");
 
         switch (estado) {
             case "ACTIVADA": tarjeta.setBackground(VERDE); break;
@@ -6533,9 +9607,7 @@ final class WSEngineFrame extends JFrame {
         return String.format(Locale.ROOT, "%.2f", valor);
     }
 }
-
 ```
-
 
 ## WM_WS/src/WSMonitorFrame.java
 
@@ -6549,14 +9621,11 @@ import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
-import javax.swing.JTextField;
-import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.border.EmptyBorder;
 import java.awt.BorderLayout;
 import java.awt.Color;
-import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
@@ -6568,10 +9637,10 @@ import java.awt.event.WindowEvent;
 import java.util.Locale;
 
 /**
- * Interfaz gráfica de WM_WS_M (monitor de la estación).
+ * Interfaz gráfica de WM_WS_M (monitor de la estación - Release 2).
  *
- * Muestra el estado que la central verá para esta WS y permite iniciar un riego
- * local, bloquear, activar o parar la estación sin usar la consola.
+ * Incluye botones para darse de alta/baja en WM_Registry por HTTPS y para
+ * reautenticarse ante WM_Central cuando las claves simétricas son restauradas/revocadas.
  */
 final class WSMonitorFrame extends JFrame {
 
@@ -6593,6 +9662,7 @@ final class WSMonitorFrame extends JFrame {
     private final JLabel etiquetaUbicacion = new JLabel(" ");
     private final JLabel etiquetaVolumen = new JLabel("Volumen acumulado: 0.00 L");
     private final JLabel etiquetaDetalle = new JLabel(" ");
+    private final JLabel etiquetaSeguridad = new JLabel(" ");
     private final JLabel etiquetaCentral = new JLabel("CENTRAL: sin conexión");
     private final JLabel etiquetaMotor = new JLabel("MOTOR: desconectado");
     private final JLabel etiquetaMensaje = new JLabel("Listo.");
@@ -6602,7 +9672,7 @@ final class WSMonitorFrame extends JFrame {
     private boolean parpadeo;
 
     WSMonitorFrame(WM_WS_M monitor) {
-        super("WM_WS_M - Monitor de estación");
+        super("WM_WS_M (Release 2) - Monitor de estación");
         this.monitor = monitor;
 
         setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
@@ -6621,9 +9691,9 @@ final class WSMonitorFrame extends JFrame {
         add(controles(), BorderLayout.SOUTH);
 
         Rectangle pantalla = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
-        setSize(Math.min(720, Math.max(560, pantalla.width - 80)),
-                Math.min(520, Math.max(400, pantalla.height - 80)));
-        setMinimumSize(new Dimension(520, 380));
+        setSize(Math.min(780, Math.max(600, pantalla.width - 80)),
+                Math.min(580, Math.max(440, pantalla.height - 80)));
+        setMinimumSize(new Dimension(580, 420));
         setLocationRelativeTo(null);
 
         refrescar();
@@ -6639,8 +9709,8 @@ final class WSMonitorFrame extends JFrame {
         panel.setBackground(FONDO_PANEL);
         panel.setBorder(new EmptyBorder(12, 18, 12, 18));
 
-        JLabel titulo = new JLabel("WM_WS_M - Monitor de estación");
-        titulo.setFont(new Font("SansSerif", Font.BOLD, 22));
+        JLabel titulo = new JLabel("WM_WS_M · Monitor de estación (Release 2)");
+        titulo.setFont(new Font("SansSerif", Font.BOLD, 21));
         titulo.setForeground(TEXTO);
 
         etiquetaUbicacion.setFont(new Font("SansSerif", Font.PLAIN, 12));
@@ -6661,7 +9731,7 @@ final class WSMonitorFrame extends JFrame {
         tarjeta.setOpaque(true);
         tarjeta.setBorder(BorderFactory.createCompoundBorder(
                 BorderFactory.createLineBorder(new Color(0, 0, 0, 90), 1, true),
-                new EmptyBorder(22, 24, 22, 24)));
+                new EmptyBorder(20, 24, 20, 24)));
 
         etiquetaEstado.setFont(new Font("SansSerif", Font.BOLD, 34));
         etiquetaEstado.setForeground(Color.WHITE);
@@ -6669,6 +9739,8 @@ final class WSMonitorFrame extends JFrame {
         etiquetaVolumen.setForeground(Color.WHITE);
         etiquetaDetalle.setFont(new Font("SansSerif", Font.PLAIN, 13));
         etiquetaDetalle.setForeground(Color.WHITE);
+        etiquetaSeguridad.setFont(new Font("SansSerif", Font.BOLD, 12));
+        etiquetaSeguridad.setForeground(Color.WHITE);
 
         etiquetaCentral.setFont(new Font("SansSerif", Font.BOLD, 13));
         etiquetaCentral.setForeground(Color.WHITE);
@@ -6680,6 +9752,7 @@ final class WSMonitorFrame extends JFrame {
         centro.add(etiquetaEstado);
         centro.add(etiquetaVolumen);
         centro.add(etiquetaDetalle);
+        centro.add(etiquetaSeguridad);
 
         JPanel enlaces = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
         enlaces.setOpaque(false);
@@ -6711,19 +9784,81 @@ final class WSMonitorFrame extends JFrame {
         JButton parar = new JButton("Parar riego");
         parar.addActionListener(e -> enviarComando("STOP_IRRIGATION", "parada"));
 
-        JPanel botones = new JPanel(new GridLayout(1, 4, 8, 0));
-        botones.setOpaque(false);
-        botones.add(regar);
-        botones.add(bloquear);
-        botones.add(activar);
-        botones.add(parar);
+        JButton altaRegistry = new JButton("Alta en WM_Registry (HTTPS)");
+        altaRegistry.addActionListener(e -> altaEnRegistry());
+        JButton reautenticar = new JButton("Reautenticar en Central");
+        reautenticar.addActionListener(e -> reautenticarCentral());
+        JButton bajaRegistry = new JButton("Baja en WM_Registry");
+        bajaRegistry.addActionListener(e -> bajaEnRegistry());
+
+        JPanel fila1 = new JPanel(new GridLayout(1, 4, 8, 0));
+        fila1.setOpaque(false);
+        fila1.add(regar);
+        fila1.add(bloquear);
+        fila1.add(activar);
+        fila1.add(parar);
+
+        JPanel fila2 = new JPanel(new GridLayout(1, 3, 8, 0));
+        fila2.setOpaque(false);
+        fila2.add(altaRegistry);
+        fila2.add(reautenticar);
+        fila2.add(bajaRegistry);
+
+        JPanel todasFilas = new JPanel(new GridLayout(2, 1, 0, 6));
+        todasFilas.setOpaque(false);
+        todasFilas.add(fila1);
+        todasFilas.add(fila2);
 
         etiquetaMensaje.setForeground(ATENUADO);
         etiquetaMensaje.setFont(new Font("SansSerif", Font.PLAIN, 12));
 
-        panel.add(botones, BorderLayout.NORTH);
+        panel.add(todasFilas, BorderLayout.NORTH);
         panel.add(etiquetaMensaje, BorderLayout.SOUTH);
         return panel;
+    }
+
+    private void altaEnRegistry() {
+        etiquetaMensaje.setText("Conectando por HTTPS con WM_Registry...");
+        new Thread(() -> {
+            String err = monitor.registrarEnRegistry();
+            SwingUtilities.invokeLater(() -> {
+                if (err != null) {
+                    JOptionPane.showMessageDialog(this, err, "WM_Registry", JOptionPane.WARNING_MESSAGE);
+                    etiquetaMensaje.setText(err);
+                } else {
+                    etiquetaMensaje.setText("Alta en WM_Registry completada; credencial recibida.");
+                }
+                refrescar();
+            });
+        }, "wm-ws-gui-registry-put").start();
+    }
+
+    private void bajaEnRegistry() {
+        int op = JOptionPane.showConfirmDialog(this,
+                "¿Dar de baja la estación en WM_Registry? Se invalidará su credencial.",
+                "Baja en WM_Registry", JOptionPane.YES_NO_OPTION);
+        if (op != JOptionPane.YES_OPTION) return;
+        new Thread(() -> {
+            String err = monitor.darDeBajaEnRegistry();
+            SwingUtilities.invokeLater(() -> {
+                if (err != null) {
+                    JOptionPane.showMessageDialog(this, err, "WM_Registry", JOptionPane.WARNING_MESSAGE);
+                } else {
+                    etiquetaMensaje.setText("Estación dada de baja en WM_Registry.");
+                }
+                refrescar();
+            });
+        }, "wm-ws-gui-registry-delete").start();
+    }
+
+    private void reautenticarCentral() {
+        String err = monitor.reautenticarConCentral();
+        if (err != null) {
+            JOptionPane.showMessageDialog(this, err, "WM_WS_M", JOptionPane.WARNING_MESSAGE);
+        } else {
+            etiquetaMensaje.setText("Reautenticando con WM_Central para obtener nueva clave simétrica...");
+        }
+        refrescar();
     }
 
     private void refrescar() {
@@ -6736,17 +9871,23 @@ final class WSMonitorFrame extends JFrame {
         estado = estadoEfectivo(vista);
 
         etiquetaUbicacion.setText("WS " + vista.idWs + "  ·  " + vista.ubicacion
-                + "  ·  Caudal nominal " + fmt(vista.caudalNominal) + " L/min");
+                + "  ·  Caudal nominal " + fmt(vista.caudalNominal) + " L/min  ·  Registry " + vista.urlRegistry);
         etiquetaEstado.setText(etiquetaEstado(estado));
         etiquetaVolumen.setText(String.format(Locale.ROOT, "Volumen acumulado: %.2f L", vista.litros));
-        etiquetaCentral.setText(vista.centralConectada ? "CENTRAL: conectada" : "CENTRAL: sin conexión");
+        etiquetaSeguridad.setText("Seguridad: " + (vista.mensajeSeguridad == null ? "-" : vista.mensajeSeguridad));
+        etiquetaCentral.setText(vista.centralConectada
+                ? "CENTRAL: conectada (AES-256-GCM)" : "CENTRAL: sin conexión");
         etiquetaCentral.setForeground(vista.centralConectada ? new Color(0x81C784) : new Color(0xE57373));
         etiquetaMotor.setText("MOTOR: " + (!vista.motorConectado ? "desconectado"
                 : vista.motorSinRespuesta ? "sin respuesta" : "OK"));
         etiquetaMotor.setForeground(vista.motorConectado && !vista.motorSinRespuesta
                 ? new Color(0x81C784) : new Color(0xE57373));
 
-        if ("REGANDO".equalsIgnoreCase(vista.estadoMotor)) {
+        if (vista.claveRevocada) {
+            etiquetaDetalle.setText("Clave simétrica revocada por WM_Central. Pulse 'Reautenticar en Central'.");
+        } else if (!vista.tieneCredencial) {
+            etiquetaDetalle.setText("Estación no registrada. Pulse 'Alta en WM_Registry (HTTPS)'.");
+        } else if ("REGANDO".equalsIgnoreCase(vista.estadoMotor)) {
             etiquetaDetalle.setText(String.format(Locale.ROOT,
                     "Caudal: %.2f L/min  ·  Operario: %s  ·  Tiempo: %d s",
                     vista.caudalLMin, vista.idOperario > 0 ? String.valueOf(vista.idOperario) : "-",
@@ -6764,6 +9905,7 @@ final class WSMonitorFrame extends JFrame {
     }
 
     private String estadoEfectivo(WM_WS_M.VistaMonitor vista) {
+        if (vista.claveRevocada) return "FUERA_SERVICIO";
         if (!vista.centralConectada) return "DESCONECTADA";
         if (!vista.motorConectado || vista.motorSinRespuesta
                 || "FUGA".equalsIgnoreCase(vista.estadoMotor)) return "FUGA";
@@ -6825,5 +9967,424 @@ final class WSMonitorFrame extends JFrame {
         return String.format(Locale.ROOT, "%.2f", valor);
     }
 }
+```
 
+## Front/server.js
+
+```
+// Front de Water Management (Release 2).
+// Sirve la carpeta "public" (página del dashboard). La página consulta API_Central
+// mediante peticiones HTTP (fetch) a sus endpoints REST.
+
+const express = require('express');
+const path = require('path');
+
+const app = express();
+const PORT = process.env.WM_FRONT_PORT || 3000;
+
+// Archivos estáticos (index.html, style.css, app.js).
+app.use(express.static(path.join(__dirname, 'public')));
+
+app.listen(PORT, () => {
+  console.log(`Front escuchando en http://localhost:${PORT}`);
+  console.log('La página consulta API_Central (por defecto http://localhost:8080).');
+  console.log('Puedes cambiarlo con el parámetro ?api=http://IP:puerto en la URL del navegador.');
+});
+```
+
+## Front/public/app.js
+
+```
+// Dashboard del Front de Water Management (Release 2).
+// Consulta API_Central mediante peticiones HTTP (fetch) y pinta el estado del sistema.
+
+// URL base de API_Central. Se puede sobrescribir con ?api=http://IP:puerto
+const params = new URLSearchParams(window.location.search);
+const API_BASE = params.get('api') || (window.API_BASE || `${window.location.protocol}//${window.location.hostname}:8080`);
+
+const INTERVALO_MS = 3000;
+
+const ETIQUETAS_ESTADO = {
+  ACTIVADA: 'Available',
+  REGANDO: 'Watering',
+  FUGA: 'Leak',
+  FUERA_SERVICIO: 'Out of Service',
+  DESCONECTADA: 'Disconnected',
+};
+
+function escapar(texto) {
+  const div = document.createElement('div');
+  div.textContent = texto == null ? '' : String(texto);
+  return div.innerHTML;
+}
+
+function pintarEstadoConexion(ok, mensaje) {
+  const nodo = document.getElementById('estado');
+  if (ok) {
+    nodo.textContent = 'Conectado';
+    nodo.className = 'estado ok';
+  } else {
+    nodo.textContent = 'Error';
+    nodo.className = 'estado error';
+  }
+  const caja = document.getElementById('error');
+  if (!ok && mensaje) {
+    caja.textContent = 'No se pudo conectar con API_Central: ' + mensaje;
+    caja.classList.remove('oculto');
+  } else {
+    caja.classList.add('oculto');
+  }
+}
+
+function pintarEstaciones(estaciones) {
+  const contenedor = document.getElementById('estaciones');
+  if (!estaciones || estaciones.length === 0) {
+    contenedor.innerHTML = '<div class="vacio">No hay estaciones registradas.</div>';
+    return;
+  }
+  contenedor.innerHTML = estaciones.map((ws) => {
+    const estado = (ws.estado || 'DESCONECTADA').toUpperCase();
+    const etiqueta = ETIQUETAS_ESTADO[estado] || estado;
+    const litros = (ws.litros == null ? 0 : Number(ws.litros)).toFixed(2);
+    const registrada = Boolean(ws.registrada);
+    const claveRevocada = Boolean(ws.claveRevocada);
+    const alertaClima = Boolean(ws.alertaClima);
+    const motivoClima = ws.motivoClima || '';
+    return `
+      <div class="tarjeta ${estado}">
+        <div class="id">WS ${escapar(ws.idWs)}</div>
+        <div class="ubicacion">${escapar(ws.ubicacion)}</div>
+        <div class="estado">${escapar(etiqueta)}</div>
+        <div class="meta">Volumen: ${litros} L</div>
+        <div class="meta">Registry: ${registrada ? 'alta' : 'no registrada'} · Clave: ${claveRevocada ? 'revocada' : ws.claveActiva ? 'activa' : 'sin clave'}</div>
+        <div class="meta">Clima: ${alertaClima ? 'ALERTA' : 'OK'}${motivoClima ? ' · ' + escapar(motivoClima) : ''}</div>
+        <div class="meta">Última conexión: ${escapar(ws.ultimaConexion) || '—'}</div>
+      </div>`;
+  }).join('');
+}
+
+function pintarOperarios(operarios) {
+  const cuerpo = document.getElementById('operarios');
+  if (!operarios || operarios.length === 0) {
+    cuerpo.innerHTML = '<tr><td colspan="2" class="vacio">Sin operarios.</td></tr>';
+    return;
+  }
+  cuerpo.innerHTML = operarios.map((op) => `
+    <tr><td>${escapar(op.idOperario)}</td><td>${escapar(op.nombre)}</td></tr>`).join('');
+}
+
+function pintarRiegos(riegos) {
+  const cuerpo = document.getElementById('riegos');
+  if (!riegos || riegos.length === 0) {
+    cuerpo.innerHTML = '<tr><td colspan="5" class="vacio">No hay riegos en curso.</td></tr>';
+    return;
+  }
+  cuerpo.innerHTML = riegos.map((r) => `
+    <tr>
+      <td>${escapar(r.requestId).slice(0, 8)}…</td>
+      <td>${escapar(r.idWs)}</td>
+      <td>${escapar(r.idOperario)}</td>
+      <td>${escapar(r.duracionSegundos)}</td>
+      <td>${escapar(r.estado)}</td>
+    </tr>`).join('');
+}
+
+function pintarClima(clima) {
+  const contenedor = document.getElementById('clima');
+  if (!clima || clima.length === 0) {
+    contenedor.innerHTML = '<div class="vacio">No hay datos de clima ni alertas.</div>';
+    return;
+  }
+  contenedor.innerHTML = clima.map((c) => {
+    const alerta = Boolean(c.alerta);
+    const temp = c.temperatura == null ? null : Number(c.temperatura);
+    const tempTexto = temp == null ? '—' : temp.toFixed(1) + ' °C';
+    const lluvia = Boolean(c.lluvia);
+    const motivo = c.motivo || (lluvia ? 'Lluvia' : (alerta ? 'Helada' : 'Sin incidencias'));
+    return `
+      <div class="clima-card ${alerta ? 'alerta' : 'ok'}">
+        <div class="ciudad">${escapar(c.ciudad)}</div>
+        <div class="detalle">Temperatura: ${tempTexto}</div>
+        <div class="detalle">${lluvia ? 'Lluvia: sí' : 'Lluvia: no'} · ${escapar(motivo)}</div>
+        <span class="badge ${alerta ? 'alerta' : 'ok'}">${alerta ? 'ALERTA' : 'OK'}</span>
+      </div>`;
+  }).join('');
+}
+
+function pintarAuditoria(eventos) {
+  const cuerpo = document.getElementById('auditoria');
+  if (!eventos || eventos.length === 0) {
+    cuerpo.innerHTML = '<tr><td colspan="5" class="vacio">Sin eventos de auditoría.</td></tr>';
+    return;
+  }
+  cuerpo.innerHTML = eventos.map((ev) => `
+    <tr>
+      <td>${escapar(ev.fechaHora)}</td>
+      <td>${escapar(ev.actor)}</td>
+      <td>${escapar(ev.ipOrigen)}</td>
+      <td>${escapar(ev.accion)}</td>
+      <td>${escapar(ev.descripcion)}</td>
+    </tr>`).join('');
+}
+
+async function cargar() {
+  try {
+    const respuesta = await fetch(`${API_BASE}/api/resumen`);
+    if (!respuesta.ok) {
+      throw new Error('HTTP ' + respuesta.status);
+    }
+    const datos = await respuesta.json();
+    pintarEstadoConexion(true);
+    pintarEstaciones(datos.estaciones);
+    pintarOperarios(datos.operarios);
+    pintarRiegos(datos.riegos);
+    pintarClima(datos.clima);
+    pintarAuditoria(datos.auditoria);
+  } catch (error) {
+    pintarEstadoConexion(false, error.message);
+  }
+}
+
+function actualizarReloj() {
+  document.getElementById('reloj').textContent = new Date().toLocaleTimeString();
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  cargar();
+  actualizarReloj();
+  setInterval(cargar, INTERVALO_MS);
+  setInterval(actualizarReloj, 1000);
+});
+```
+
+## Front/public/index.html
+
+```
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Water Management — Dashboard</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="cabecera">
+    <h1>Water Management</h1>
+    <div class="estado-conexion">
+      <span id="estado" class="estado">Conectando…</span>
+      <span id="reloj" class="reloj"></span>
+    </div>
+  </header>
+
+  <div id="error" class="error-caja oculto"></div>
+
+  <main>
+    <section class="seccion">
+      <h2>Estaciones de riego (WS)</h2>
+      <div id="estaciones" class="grid-estaciones"></div>
+    </section>
+
+    <div class="columnas">
+      <section class="seccion">
+        <h2>Operarios (FO)</h2>
+        <table class="tabla">
+          <thead>
+            <tr><th>ID</th><th>Nombre</th></tr>
+          </thead>
+          <tbody id="operarios"></tbody>
+        </table>
+      </section>
+
+      <section class="seccion">
+        <h2>Riegos en curso</h2>
+        <table class="tabla">
+          <thead>
+            <tr><th>Request</th><th>WS</th><th>Operario</th><th>Dur. (s)</th><th>Estado</th></tr>
+          </thead>
+          <tbody id="riegos"></tbody>
+        </table>
+      </section>
+    </div>
+
+    <section class="seccion">
+      <h2>Clima y alertas (WM_W)</h2>
+      <div id="clima" class="grid-clima"></div>
+    </section>
+
+    <section class="seccion">
+      <h2>Registro de auditoría</h2>
+      <table class="tabla">
+        <thead>
+          <tr><th>Fecha/Hora</th><th>Quién</th><th>Desde (IP)</th><th>Acción</th><th>Descripción</th></tr>
+        </thead>
+        <tbody id="auditoria"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <footer class="pie">
+    Datos servidos por <strong>API_Central</strong> vía HTTP (REST). Se actualiza cada 3 s.
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
+```
+
+## Front/public/style.css
+
+```
+:root {
+  --fondo: #14161a;
+  --panel: #1e2228;
+  --borde: #2c313a;
+  --texto: #eaeef2;
+  --atenuado: #9aa4b0;
+  --verde: #2e7d32;
+  --verde-claro: #4caf50;
+  --rojo: #c62828;
+  --naranja: #ef6c00;
+  --gris: #616161;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--fondo);
+  color: var(--texto);
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+.cabecera {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 16px 22px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--borde);
+}
+
+.cabecera h1 { margin: 0; font-size: 1.4rem; }
+
+.estado-conexion { display: flex; align-items: center; gap: 14px; }
+
+.estado { font-weight: 600; }
+.estado.ok { color: var(--verde-claro); }
+.estado.error { color: var(--rojo); }
+
+.reloj { color: var(--atenuado); font-size: 0.85rem; }
+
+.error-caja {
+  margin: 14px 22px 0;
+  padding: 10px 14px;
+  background: #3a1d1d;
+  border: 1px solid var(--rojo);
+  border-radius: 6px;
+  color: #ffd2d2;
+}
+
+.oculto { display: none; }
+
+main { padding: 18px 22px 8px; }
+
+.seccion { margin-bottom: 22px; }
+.seccion h2 {
+  margin: 0 0 12px;
+  font-size: 1.05rem;
+  color: var(--atenuado);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.grid-estaciones {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 14px;
+}
+
+.tarjeta {
+  border: 1px solid var(--borde);
+  border-radius: 8px;
+  padding: 14px 16px;
+  color: #fff;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tarjeta .id { font-weight: 700; font-size: 1.1rem; }
+.tarjeta .ubicacion { font-size: 0.85rem; opacity: 0.9; }
+.tarjeta .estado { font-weight: 700; font-size: 1.05rem; }
+.tarjeta .meta { font-size: 0.8rem; opacity: 0.85; }
+
+.estado-ACTIVADA, .tarjeta.ACTIVADA { background: var(--verde); }
+.estado-REGANDO, .tarjeta.REGANDO { background: var(--verde-claro); animation: parpadeo 1s infinite; }
+.estado-FUGA, .tarjeta.FUGA { background: var(--rojo); }
+.estado-FUERA_SERVICIO, .tarjeta.FUERA_SERVICIO { background: var(--naranja); }
+.estado-DESCONECTADA, .tarjeta.DESCONECTADA { background: var(--gris); }
+
+@keyframes parpadeo {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+
+.columnas {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 18px;
+}
+
+@media (max-width: 720px) {
+  .columnas { grid-template-columns: 1fr; }
+}
+
+.tabla {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--panel);
+  border: 1px solid var(--borde);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.tabla th, .tabla td {
+  text-align: left;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--borde);
+  font-size: 0.9rem;
+}
+
+.tabla th { color: var(--atenuado); text-transform: uppercase; font-size: 0.75rem; }
+
+.grid-clima {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 14px;
+}
+
+.clima-card {
+  background: var(--panel);
+  border: 1px solid var(--borde);
+  border-radius: 8px;
+  padding: 12px 16px;
+}
+
+.clima-card.alerta { border-color: var(--rojo); background: #3a1d1d; }
+.clima-card.ok { border-color: var(--verde); }
+
+.clima-card .ciudad { font-weight: 700; }
+.clima-card .detalle { font-size: 0.85rem; color: var(--atenuado); }
+.clima-card .badge { display: inline-block; margin-top: 6px; padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; font-weight: 700; }
+.clima-card .badge.alerta { background: var(--rojo); color: #fff; }
+.clima-card .badge.ok { background: var(--verde); color: #fff; }
+
+.vacio { color: var(--atenuado); font-style: italic; }
+
+.pie {
+  padding: 12px 22px 18px;
+  color: var(--atenuado);
+  font-size: 0.8rem;
+}
 ```

@@ -86,7 +86,7 @@ public final class HiloCentral extends Thread {
                     } catch (IOException e) {
                         central.auditar("WS " + idWs, direccionRemota(), "ERROR_CIFRADO_WS",
                                 "No se pudo descifrar trama de WS " + idWs + ": " + e.getMessage());
-                        enviarRespuestaYEsperarAck("ACK#STATUS#KO#KEY_INVALID");
+                        enviarRespuestaYEsperarAck(WireProtocol.cifrar("ACK#STATUS#KO#KEY_INVALID", claveSimetrica));
                         break;
                     }
                 } else {
@@ -245,28 +245,6 @@ public final class HiloCentral extends Thread {
             try { ubicacion = URLDecoder.decode(p[2], StandardCharsets.UTF_8.name()); }
             catch (Exception e) { ubicacion = p[2]; }
             caudalNominal = decimal(p[3], -1);
-        } else if (h.length >= 5) {
-            try { ubicacion = URLDecoder.decode(h[2], StandardCharsets.UTF_8.name()); }
-            catch (Exception e) { ubicacion = h[2]; }
-            caudalNominal = decimal(h[3], -1);
-            String credencialRecibida = h[4].trim();
-            if (credencialRecibida.isEmpty()) {
-                central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
-                        "La WS " + idWs + " no envió credencial de WM_Registry.");
-                return "HELLO_OK#KO#FALTA_CREDENCIAL_REGISTRY";
-            }
-            try {
-                String hashRecibido = credencialRecibida.length() == 64 && credencialRecibida.matches("[0-9a-fA-F]+")
-                        ? credencialRecibida.toLowerCase()
-                        : WireProtocol.sha256Hex(credencialRecibida);
-                if (!credencialHash.equalsIgnoreCase(hashRecibido)) {
-                    central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
-                            "Credencial de WM_Registry incorrecta para WS " + idWs);
-                    return "HELLO_OK#KO#CREDENCIAL_INVALIDA";
-                }
-            } catch (IOException e) {
-                return "HELLO_OK#KO#ERROR_VALIDANDO_CREDENCIAL";
-            }
         } else {
             central.auditar("WS " + idWs, direccionRemota(), "AUTENTICACION_FALLIDA",
                     "Saludo HELLO sin credenciales de WM_Registry para WS " + idWs);

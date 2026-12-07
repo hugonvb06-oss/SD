@@ -103,6 +103,7 @@ public final class ApiCentral {
         servidor.createContext("/api/estaciones", this::estaciones);
         servidor.createContext("/api/operarios", this::operarios);
         servidor.createContext("/api/riegos", this::riegos);
+        servidor.createContext("/api/estado-meteo", this::estadoMeteo);
         servidor.createContext("/api/clima", this::clima);
         servidor.createContext("/api/resumen", this::resumen);
         servidor.createContext("/api/alerta", this::alerta);
@@ -177,6 +178,32 @@ public final class ApiCentral {
         });
     }
 
+    private void estadoMeteo(HttpExchange ex) throws IOException {
+        manejar(ex, "PUT", () -> {
+            Map<String, Object> datos = JSON.readValue(ex.getRequestBody(), TIPO_MAPA);
+            String ciudad = texto(datos.get("ciudad"));
+            if (ciudad == null || ciudad.isBlank() || !(datos.get("disponible") instanceof Boolean)) {
+                responder(ex, 400, Map.of("error", "Se requieren ciudad y disponible."));
+                return;
+            }
+            boolean disponible = Boolean.TRUE.equals(datos.get("disponible"));
+            synchronized (this) {
+                try (PreparedStatement ps = conexion.prepareStatement(
+                        "INSERT INTO Auditoria(fecha_hora,actor,ip_origen,accion,descripcion) VALUES(?,?,?,?,?)")) {
+                    ps.setString(1, Instant.now().toString());
+                    ps.setString(2, "WM_W");
+                    ps.setString(3, ex.getRemoteAddress().getAddress().getHostAddress());
+                    ps.setString(4, disponible ? "OPENWEATHER_RESTABLECIDO" : "OPENWEATHER_NO_DISPONIBLE");
+                    ps.setString(5, (disponible ? "Clima disponible en " : "Imposible acceder al clima de ") + ciudad);
+                    ps.executeUpdate();
+                } catch (java.sql.SQLException e) {
+                    throw new IOException("Error guardando el estado meteorológico", e);
+                }
+            }
+            responder(ex, 200, Map.of("ok", true));
+        });
+    }
+
     private void alerta(HttpExchange ex) throws IOException {
         manejar(ex, "PUT", () -> {
             String cuerpo = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
@@ -209,7 +236,7 @@ public final class ApiCentral {
     private synchronized List<Map<String, Object>> leerEstaciones() {
         List<Map<String, Object>> items = new ArrayList<>();
         String sql = "SELECT id_ws, ubicacion, estado, cant_agua, ultima_conexion, "
-                + "credencial_hash, registrada, clave_revocada, alerta_clima, motivo_clima "
+                + "(clave_simetrica IS NOT NULL AND length(clave_simetrica)>0) AS clave_activa, registrada, clave_revocada, alerta_clima, motivo_clima "
                 + "FROM WS ORDER BY id_ws";
         try (Statement s = conexion.createStatement(); ResultSet rs = s.executeQuery(sql)) {
             while (rs.next()) {
@@ -220,6 +247,7 @@ public final class ApiCentral {
                 m.put("litros", rs.getDouble("cant_agua"));
                 m.put("ultimaConexion", rs.getString("ultima_conexion"));
                 m.put("registrada", rs.getInt("registrada") == 1);
+                m.put("claveActiva", rs.getBoolean("clave_activa"));
                 m.put("claveRevocada", rs.getInt("clave_revocada") == 1);
                 m.put("alertaClima", rs.getInt("alerta_clima") == 1);
                 m.put("motivoClima", rs.getString("motivo_clima"));

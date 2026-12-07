@@ -15,7 +15,7 @@ services:
       KAFKA_NODE_ID: "1"
       KAFKA_PROCESS_ROLES: "broker,controller"
       KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:19092"
-      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092,EXTERNAL://localhost:19092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092,EXTERNAL://${WM_PUBLIC_HOST:-localhost}:19092"
       KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT"
       KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
@@ -35,6 +35,8 @@ services:
       retries: 12
 
   central:
+    stdin_open: true
+    tty: true
     build:
       context: ..
       dockerfile: WM_Central/Dockerfile
@@ -52,9 +54,39 @@ services:
     ports:
       - "5000:5000"
     volumes:
-      - central-data:/data
+      - ${WM_DATABASE_DIR:-central-data}:/data
     restart: unless-stopped
 
+  registry:
+    build: ../WM_Registry
+    environment:
+      WM_DB_PATH: /data/watermanagement.db
+      WM_REGISTRY_CERT_SAN: "SAN=dns:registry,dns:localhost,ip:127.0.0.1,${WM_PUBLIC_SAN:-dns:localhost.localdomain}"
+      WM_REGISTRY_KEYSTORE: /certs/registry.p12
+    volumes:
+      - ${WM_DATABASE_DIR:-central-data}:/data
+      - registry-certs:/certs
+    ports:
+      - "8443:8443"
+    restart: unless-stopped
+  api-central:
+    build:
+      context: ..
+      dockerfile: WM_API_Central/Dockerfile
+    environment:
+      WM_DB_PATH: /data/watermanagement.db
+    volumes:
+      - ${WM_DATABASE_DIR:-central-data}:/data
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+  front:
+    build:
+      context: ..
+      dockerfile: Front/Dockerfile
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
   ws-monitor:
     build:
       context: ..
@@ -107,3 +139,4 @@ volumes:
   kafka-data:
   central-data:
   ws1-state:
+  registry-certs:

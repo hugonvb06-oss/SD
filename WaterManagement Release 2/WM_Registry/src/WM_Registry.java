@@ -119,8 +119,7 @@ public final class WM_Registry {
                 ks.load(in, password);
                 return;
             } catch (Exception e) {
-                System.out.println("Regenerando keystore HTTPS autofirmado en " + path + " (" + e.getMessage() + ")");
-                Files.deleteIfExists(path);
+                throw new IllegalStateException("No se pudo abrir el almacén TLS existente.", e);
             }
         }
         Path parent = path.getParent();
@@ -141,7 +140,7 @@ public final class WM_Registry {
                 "-keypass", new String(password),
                 "-validity", "3650",
                 "-dname", "CN=wm-registry, OU=SD, O=WaterManagement, L=Alicante, C=ES",
-                "-ext", "SAN=ip:127.0.0.1,dns:localhost"
+                "-ext", env("WM_REGISTRY_CERT_SAN", "SAN=ip:127.0.0.1,dns:localhost")
         );
         pb.redirectErrorStream(true);
         Process p = pb.start();
@@ -244,7 +243,15 @@ public final class WM_Registry {
                     }
                     String credential = generarCredencial();
                     String credentialHash = hash(credential);
-                    String expira = store.registrar(wsId, location.trim(), credentialHash);
+                    String expira;
+                    synchronized (store) {
+                        String reason = store.autenticar(wsId, bearer(exchange));
+                        if (reason != null && !"WS_NO_REGISTRADA".equals(reason) && !"TOKEN_CADUCADO".equals(reason)) {
+                            send(exchange, 403, error("Se requiere la credencial de la estación."));
+                            return;
+                        }
+                        expira = store.registrar(wsId, location.trim(), credentialHash);
+                    }
                     store.auditar("WS " + wsId, remoteIp, "ALTA_WS_REGISTRY",
                             "Estación registrada en WM_Registry con ubicación '" + location.trim()
                                     + "' y credencial emitida (caduca en " + expira + ").");
@@ -270,7 +277,14 @@ public final class WM_Registry {
                 }
 
                 if ("DELETE".equals(method)) {
-                    boolean removed = store.darDeBaja(wsId);
+                    boolean removed;
+                    synchronized (store) {
+                        if (store.autenticar(wsId, bearer(exchange)) != null) {
+                            send(exchange, 403, error("Credencial no válida."));
+                            return;
+                        }
+                        removed = store.darDeBaja(wsId);
+                    }
                     if (!removed) { send(exchange, 404, error("WS no encontrada")); return; }
                     store.auditar("WS " + wsId, remoteIp, "BAJA_WS_REGISTRY",
                             "Estación dada de baja en WM_Registry; credenciales y clave simétrica invalidadas.");
@@ -292,6 +306,11 @@ public final class WM_Registry {
             } finally {
                 exchange.close();
             }
+        }
+
+        private static String bearer(HttpExchange exchange) {
+            String header = exchange.getRequestHeaders().getFirst("Authorization");
+            return header != null && header.startsWith("Bearer ") ? header.substring(7) : "";
         }
 
         private static void cors(HttpExchange exchange) {
@@ -439,6 +458,7 @@ public final class WM_Registry {
                 }
             }
             if (expected == null) return "WS_NO_REGISTRADA";
+            if (!MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8), hash(credential).getBytes(StandardCharsets.UTF_8))) return "CREDENCIAL_INVALIDA";
             if (expira != null && !expira.trim().isEmpty()) {
                 try {
                     if (Instant.parse(expira.trim()).isBefore(Instant.now())) return "TOKEN_CADUCADO";
@@ -446,9 +466,7 @@ public final class WM_Registry {
                     return "TOKEN_CADUCADO";
                 }
             }
-            byte[] a = expected.getBytes(StandardCharsets.UTF_8);
-            byte[] b = hash(credential).getBytes(StandardCharsets.UTF_8);
-            return MessageDigest.isEqual(a, b) ? null : "CREDENCIAL_INVALIDA";
+            return null;
         }
 
         synchronized Map<String, Object> consultar(int id) throws SQLException {

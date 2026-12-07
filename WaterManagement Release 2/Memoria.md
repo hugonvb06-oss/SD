@@ -1,10 +1,63 @@
 # WaterManagement — Memoria de la práctica
 
-**Asignatura:** Sistemas Distribuidos (SD 26/27) · Release 1
+**Asignatura:** Sistemas Distribuidos (SD 26/27) · Release 2
 **Autores:** Hugo Nicolás Vila Bernabeu · Kevin Monasterios Espejo
-**Repositorio:** GitHub (UA_SD) — `WaterManagement/`
+**Repositorio:** GitHub (UA_SD) — `WaterManagement Release 2/`
 
 ---
+
+## Componentes y comunicaciones de la Release 2
+
+Registry entrega por HTTPS la credencial de cada estación. SQLite conserva su hash y la fecha de caducidad. La Central valida el alta y el token antes de entregar una clave de sesión propia de la estación. El canal usa AES-GCM para que el receptor pueda detectar cambios en el mensaje además de proteger su contenido. La revocación desde Central desactiva la estación hasta que el monitor solicita autenticarse de nuevo. El monitor valida el certificado del Registry mediante el almacén de confianza instalado en el PC 2.
+
+La oficina meteorológica consulta OpenWeather cada cuatro segundos y puede cambiar de ciudad desde el menú. Envía alertas y cancelaciones por PUT a API Central. La Central aplica el bloqueo a las estaciones de la localidad afectada y espera al fin de un riego en curso. El Front consulta el resumen REST, incluida la auditoría. Los operarios intercambian solicitudes y resultados con Central mediante Kafka.
+
+## Prueba de integración local
+
+Con dos estaciones activas, un operario solicitó 12 segundos de riego en Alicante. Una respuesta meteorológica de prueba de −2 °C con lluvia activó el bloqueo tras completar 2,01 litros. El tiempo favorable restauró Alicante. La revocación, reautenticación y baja afectaron únicamente a esa estación. Madrid siguió disponible. La prueba se realizó con procesos locales, Kafka y SQLite. Las capturas del escenario definitivo deben obtenerse en el despliegue distribuido.
+
+## Despliegue de meteorología
+
+
+Desde la carpeta `WM_W`, copia `.env.example` a `.env` en cada equipo nuevo.
+Rellena `WM_OPENWEATHER_API_KEY` con tu clave y ajusta `WM_API_CENTRAL_URL` a la dirección de la API desplegada.
+Arranca con `docker compose run --build --rm weather`. El menú permite cambiar de ciudad y los cambios se guardan en `config/cities.json`.
+
+### Despliegue de la Release 2 con Docker
+
+En EC2, usar el mismo proyecto Compose y el volumen Kafka de la instalación existente.
+Configurar en el entorno de Compose `WM_PUBLIC_HOST=13.50.182.141`,
+`WM_PUBLIC_SAN=ip:13.50.182.141` y `WM_DATABASE_DIR=/home/ubuntu/SD/WaterManagement/database`.
+Hacer una copia consistente de SQLite antes de sustituir la Central. Desde la carpeta
+`docker`, arrancar la parte cloud con `docker compose up -d --build kafka central registry api-central front`.
+El panel escucha en el puerto 3000 y consulta la API del mismo servidor en el puerto 8080.
+La Central atiende a las estaciones en 5000 y Kafka anuncia el puerto externo 19092.
+
+Para confiar en el Registry, exportar su certificado público en EC2 con
+`docker compose exec -T registry keytool -exportcert -rfc -alias wm-registry -keystore /certs/registry.p12 -storepass wm-registry-2026 > registry.crt`.
+Transferir ese certificado por SSH al PC 2 e importarlo con
+`keytool -importcert -alias wm-registry -file registry.crt -keystore registry-trust.p12 -storetype PKCS12 -storepass changeit`.
+Montar ese almacén en el monitor como `/trust/registry-trust.p12` y definir
+`JAVA_TOOL_OPTIONS=-Djavax.net.ssl.trustStore=/trust/registry-trust.p12 -Djavax.net.ssl.trustStorePassword=changeit`.
+Configurar `WM_REGISTRY_URL=https://13.50.182.141:8443` y `WM_CENTRAL_HOST=13.50.182.141`.
+Cada estación necesita un ID propio y almacenamiento persistente independiente para su credencial.
+En el PC 1 los FO usan `WM_KAFKA_HOST=13.50.182.141`, `WM_KAFKA_PORT=19092` y un ID por operario.
+
+En el PC 2, guardar el almacén público en `docker/registry-trust.p12` y definir
+`WM_WS_ID` y `WM_WS_LOCATION` en la terminal. Desde `docker` ejecutar
+`docker compose -p estacion1 -f station.yaml up -d --build`.
+Para otra estación, cambiar el ID, la ubicación y el proyecto (por ejemplo `-p estacion2`).
+Motor y monitor comparten loopback y se ejecutan como procesos independientes.
+El menú de reautenticación está en `docker compose -p estacion1 -f station.yaml attach monitor`.
+En EC2, para abrir la consola de Central, habilitar entrada interactiva en su servicio
+y usar `docker compose attach central`. Desacoplarse con Ctrl-P seguido de Ctrl-Q.
+En el PC 1 construir el FO desde la raíz de Release 2 con
+`docker build -f WM_FO/Dockerfile -t wm-fo .` y abrir una terminal por operario:
+`docker run --rm -it -e WM_FO_ID=1 -e WM_KAFKA_HOST=13.50.182.141 -e WM_KAFKA_PORT=19092 wm-fo`.
+Registrar antes ese ID desde el menú de Central.
+
+
+## Documentación y resultados heredados de Release 1
 
 ## 1. Introducción
 
@@ -249,57 +302,57 @@ en el laboratorio se abren localmente (no hace falta nada más). Para ver la ven
 
 ### 7.1 WM_Central — estación regando (Watering, verde)
 
-![Central: Watering](doc/capturas/01-central-watering.png)
+![Central: Watering](../WaterManagement/doc/capturas/01-central-watering.png)
 Se observan las tarjetas de estación con sus estados y colores: WS 77 en **Watering**
 (verde) con caudal, volumen acumulado y operario, y las WS 1 y 70 en **Disconnected** (gris).
 
 ### 7.2 WM_Central — Leak (rojo)
 
-![Central: Leak](doc/capturas/02-central-leak.png)
+![Central: Leak](../WaterManagement/doc/capturas/02-central-leak.png)
 Al simular una avería KO en el motor, la central muestra la WS 77 en **Leak** (rojo) y
 aborta el riego conservando el volumen ya suministrado.
 
 ### 7.3 WM_Central — Out of Service (naranja)
 
-![Central: Out of Service](doc/capturas/03-central-out-of-service.png)
+![Central: Out of Service](../WaterManagement/doc/capturas/03-central-out-of-service.png)
 Tras la orden de bloqueo, la estación pasa a **Out of Service** (naranja) con la leyenda
 literal.
 
 ### 7.4 WM_Central — Disconnected (gris)
 
-![Central: Disconnected](doc/capturas/04-central-disconnected.png)
+![Central: Disconnected](../WaterManagement/doc/capturas/04-central-disconnected.png)
 Al detener el monitor, la central marca la WS como **Disconnected** (gris).
 
 ### 7.5 Monitor de la WS — disponible
 
-![Monitor: disponible](doc/capturas/05-monitor-disponible.png)
+![Monitor: disponible](../WaterManagement/doc/capturas/05-monitor-disponible.png)
 Ventana del monitor con el estado de la estación y los indicadores de enlace con CENTRAL y
 con el motor.
 
 ### 7.6 Motor de la WS — disponible
 
-![Motor: disponible](doc/capturas/06-motor-disponible.png)
+![Motor: disponible](../WaterManagement/doc/capturas/06-motor-disponible.png)
 Ventana del motor con el volumen acumulado y los botones de simulación de avería.
 
 ### 7.7 Monitor — Leak
 
-![Monitor: Leak](doc/capturas/07-monitor-leak.png)
+![Monitor: Leak](../WaterManagement/doc/capturas/07-monitor-leak.png)
 El monitor detecta la avería del motor y muestra la estación en **Leak** (rojo).
 
 ### 7.8 Motor — Leak (KO)
 
-![Motor: Leak](doc/capturas/08-motor-leak.png)
+![Motor: Leak](../WaterManagement/doc/capturas/08-motor-leak.png)
 El motor con la avería KO activa y el informe final pendiente de confirmar.
 
 ### 7.9 Operario (WM_FO) — conectado
 
-![FO: conectado](doc/capturas/09-fo-conectado.png)
+![FO: conectado](../WaterManagement/doc/capturas/09-fo-conectado.png)
 Ventana del operario con Kafka conectado, latido de CENTRAL y pestañas de riego manual,
 fichero y WS disponibles.
 
 ### 7.10 Operario (WM_FO) — riego en curso y completado
 
-![FO: riego](doc/capturas/10-fo-riego.png)
+![FO: riego](../WaterManagement/doc/capturas/10-fo-riego.png)
 El operario solicita un riego a la WS 77 y recibe los eventos `AUTHORIZED`, `STARTED`,
 `PROGRESS` y `COMPLETED` con la telemetría del servicio.
 
@@ -315,3 +368,7 @@ El operario solicita un riego a la WS 77 y recibe los eventos `AUTHORIZED`, `STA
 4. Caída del motor durante un riego → fuga → reinicio conserva el volumen acumulado. **OK.**
 5. Caída del FO durante un riego → el riego continúa y, al reiniciar, recupera y muestra el
    resultado final (`CONSULTAR_ESTADO` + fichero de pendientes). **OK.**
+
+## Comprobación local de la pérdida de OpenWeather
+
+Durante la prueba se simuló HTTP 503 en el proveedor. WM_W conservó el estado meteorológico anterior y comunicó la incidencia. SQLite registró una sola entrada OPENWEATHER_NO_DISPONIBLE durante el fallo y una OPENWEATHER_RESTABLECIDO al volver las lecturas. El panel consulta estos eventos mediante la auditoría de API Central.

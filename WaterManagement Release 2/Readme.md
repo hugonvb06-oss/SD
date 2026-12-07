@@ -234,3 +234,36 @@ npm start        # http://localhost:3000
 Desde la carpeta `WM_W`, copia `.env.example` a `.env` en cada equipo nuevo.
 Rellena `WM_OPENWEATHER_API_KEY` con tu clave y ajusta `WM_API_CENTRAL_URL` a la dirección de la API desplegada.
 Arranca con `docker compose run --build --rm weather`. El menú permite cambiar de ciudad y los cambios se guardan en `config/cities.json`.
+
+### Despliegue de la Release 2 con Docker
+
+En EC2, usar el mismo proyecto Compose y el volumen Kafka de la instalación existente.
+Configurar en el entorno de Compose `WM_PUBLIC_HOST=13.50.182.141`,
+`WM_PUBLIC_SAN=ip:13.50.182.141` y `WM_DATABASE_DIR=/home/ubuntu/SD/WaterManagement/database`.
+Hacer una copia consistente de SQLite antes de sustituir la Central. Desde la carpeta
+`docker`, arrancar la parte cloud con `docker compose up -d --build kafka central registry api-central front`.
+El panel escucha en el puerto 3000 y consulta la API del mismo servidor en el puerto 8080.
+La Central atiende a las estaciones en 5000 y Kafka anuncia el puerto externo 19092.
+
+Para confiar en el Registry, exportar su certificado público en EC2 con
+`docker compose exec -T registry keytool -exportcert -rfc -alias wm-registry -keystore /certs/registry.p12 -storepass wm-registry-2026 > registry.crt`.
+Transferir ese certificado por SSH al PC 2 e importarlo con
+`keytool -importcert -alias wm-registry -file registry.crt -keystore registry-trust.p12 -storetype PKCS12 -storepass changeit`.
+Montar ese almacén en el monitor como `/trust/registry-trust.p12` y definir
+`JAVA_TOOL_OPTIONS=-Djavax.net.ssl.trustStore=/trust/registry-trust.p12 -Djavax.net.ssl.trustStorePassword=changeit`.
+Configurar `WM_REGISTRY_URL=https://13.50.182.141:8443` y `WM_CENTRAL_HOST=13.50.182.141`.
+Cada estación necesita un ID propio y almacenamiento persistente independiente para su credencial.
+En el PC 1 los FO usan `WM_KAFKA_HOST=13.50.182.141`, `WM_KAFKA_PORT=19092` y un ID por operario.
+
+En el PC 2, guardar el almacén público en `docker/registry-trust.p12` y definir
+`WM_WS_ID` y `WM_WS_LOCATION` en la terminal. Desde `docker` ejecutar
+`docker compose -p estacion1 -f station.yaml up -d --build`.
+Para otra estación, cambiar el ID, la ubicación y el proyecto (por ejemplo `-p estacion2`).
+Motor y monitor comparten loopback y se ejecutan como procesos independientes.
+El menú de reautenticación está en `docker compose -p estacion1 -f station.yaml attach monitor`.
+En EC2, para abrir la consola de Central, habilitar entrada interactiva en su servicio
+y usar `docker compose attach central`. Desacoplarse con Ctrl-P seguido de Ctrl-Q.
+En el PC 1 construir el FO desde la raíz de Release 2 con
+`docker build -f WM_FO/Dockerfile -t wm-fo .` y abrir una terminal por operario:
+`docker run --rm -it -e WM_FO_ID=1 -e WM_KAFKA_HOST=13.50.182.141 -e WM_KAFKA_PORT=19092 wm-fo`.
+Registrar antes ese ID desde el menú de Central.

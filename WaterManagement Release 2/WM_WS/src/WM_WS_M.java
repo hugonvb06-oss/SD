@@ -397,9 +397,7 @@ public final class WM_WS_M {
 
         String respuesta;
         try {
-            respuesta = WireProtocol.esTramaCifrada(tramaRespuesta)
-                    ? WireProtocol.descifrar(tramaRespuesta, claveSimetrica)
-                    : tramaRespuesta;
+            respuesta = WireProtocol.descifrar(tramaRespuesta, claveSimetrica);
         } catch (IOException e) {
             mensajeSeguridad = "Mensajes con WM_Central no comprensibles (clave simétrica no válida): " + mensajeCorto(e);
             System.err.println("[SEGURIDAD] " + mensajeSeguridad);
@@ -636,13 +634,9 @@ public final class WM_WS_M {
         }
     }
 
-    private static RespuestaHttp peticionHttps(String metodo, String url, String cuerpoJson) throws Exception {
+    private RespuestaHttp peticionHttps(String metodo, String url, String cuerpoJson) throws Exception {
         HttpsURLConnection conn = (HttpsURLConnection) URI.create(url).toURL().openConnection();
-        if (url.startsWith("https://")) {
-            SSLContext sc = crearSslContextConfianzaLaboratorio();
-            conn.setSSLSocketFactory(sc.getSocketFactory());
-            conn.setHostnameVerifier((hostname, session) -> true);
-        }
+        if (tieneCredencial()) conn.setRequestProperty("Authorization", "Bearer " + credencialRegistry);
         conn.setRequestMethod(metodo);
         conn.setConnectTimeout(6_000);
         conn.setReadTimeout(8_000);
@@ -664,19 +658,6 @@ public final class WM_WS_M {
             }
         }
         return new RespuestaHttp(code, resp);
-    }
-
-    private static SSLContext crearSslContextConfianzaLaboratorio() throws Exception {
-        TrustManager[] trustAll = new TrustManager[]{
-                new X509TrustManager() {
-                    @Override public void checkClientTrusted(X509Certificate[] chain, String authType) { }
-                    @Override public void checkServerTrusted(X509Certificate[] chain, String authType) { }
-                    @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
-                }
-        };
-        SSLContext sc = SSLContext.getInstance("TLS");
-        sc.init(null, trustAll, new SecureRandom());
-        return sc;
     }
 
     private static String extraerCampoJson(String json, String campo) {
@@ -866,7 +847,7 @@ public final class WM_WS_M {
             try {
                 servidor = new ServerSocket();
                 servidor.setReuseAddress(true);
-                servidor.bind(new InetSocketAddress(puerto));
+                servidor.bind(new InetSocketAddress(Parametros.env("WM_MOTOR_BIND", "0.0.0.0"), puerto));
             } catch (IOException e) {
                 System.err.println("[MOTOR] No se pudo abrir el puerto " + puerto + ": " + e.getMessage());
                 activo = false;

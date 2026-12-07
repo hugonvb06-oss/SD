@@ -3,7 +3,7 @@
 
 // URL base de API_Central. Se puede sobrescribir con ?api=http://IP:puerto
 const params = new URLSearchParams(window.location.search);
-const API_BASE = params.get('api') || (window.API_BASE || 'http://localhost:8080');
+const API_BASE = params.get('api') || (window.API_BASE || `${window.location.protocol}//${window.location.hostname}:8080`);
 
 const INTERVALO_MS = 3000;
 
@@ -59,7 +59,7 @@ function pintarEstaciones(estaciones) {
         <div class="ubicacion">${escapar(ws.ubicacion)}</div>
         <div class="estado">${escapar(etiqueta)}</div>
         <div class="meta">Volumen: ${litros} L</div>
-        <div class="meta">Registry: ${registrada ? 'alta' : 'no registrada'} · Clave: ${claveRevocada ? 'revocada' : 'activa'}</div>
+        <div class="meta">Registry: ${registrada ? 'alta' : 'no registrada'} · Clave: ${claveRevocada ? 'revocada' : ws.claveActiva ? 'activa' : 'sin clave'}</div>
         <div class="meta">Clima: ${alertaClima ? 'ALERTA' : 'OK'}${motivoClima ? ' · ' + escapar(motivoClima) : ''}</div>
         <div class="meta">Última conexión: ${escapar(ws.ultimaConexion) || '—'}</div>
       </div>`;
@@ -101,7 +101,7 @@ function pintarClima(clima) {
   contenedor.innerHTML = clima.map((c) => {
     const alerta = Boolean(c.alerta);
     const temp = c.temperatura == null ? null : Number(c.temperatura);
-    const tempTexto = temp == null ? '—' : (temp - 273.15).toFixed(1) + ' °C';
+    const tempTexto = temp == null ? '—' : temp.toFixed(1) + ' °C';
     const lluvia = Boolean(c.lluvia);
     const motivo = c.motivo || (lluvia ? 'Lluvia' : (alerta ? 'Helada' : 'Sin incidencias'));
     return `

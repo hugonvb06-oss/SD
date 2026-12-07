@@ -497,13 +497,30 @@ public final class WM_W {
     /** Envia los cambios de estado meteorologico al endpoint REST de API_Central. */
     private static final class CentralNotifier {
         private final String endpoint;
+        private final String serviceStatusUrl;
         private final HttpClient client;
 
         private CentralNotifier(String baseUrl, String alertPath) {
             String base = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
             String path = alertPath.startsWith("/") ? alertPath : "/" + alertPath;
             this.endpoint = base + path;
+            this.serviceStatusUrl = base + "/api/estado-meteo";
             this.client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        }
+
+        private boolean reportAvailability(WeatherLocation location, boolean available) {
+            try {
+                String body = JSON.writeValueAsString(Map.of("ciudad", location.getQuery(), "disponible", available));
+                HttpRequest request = HttpRequest.newBuilder(URI.create(serviceStatusUrl))
+                        .timeout(Duration.ofSeconds(7)).header("Content-Type", "application/json")
+                        .PUT(HttpRequest.BodyPublishers.ofString(body)).build();
+                return client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode() == 200;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (IOException e) {
+                System.err.println("Error comunicando disponibilidad de OpenWeather a API_Central.");
+            }
+            return false;
         }
 
         private boolean notify(WeatherLocation location, WeatherReading reading, boolean active) {
@@ -547,6 +564,7 @@ public final class WM_W {
         private final CentralNotifier notifier;
         private final long intervalMs;
         private final CopyOnWriteArrayList<WeatherLocation> locations = new CopyOnWriteArrayList<>();
+        private final java.util.Set<String> unavailable = ConcurrentHashMap.newKeySet();
         private final Map<String, Boolean> lastNotifiedAlert = new ConcurrentHashMap<>();
 
         private WeatherMonitor(OpenWeatherClient openWeather, CentralNotifier notifier, long intervalMs) {
@@ -561,6 +579,7 @@ public final class WM_W {
             List<String> activeKeys = new ArrayList<>();
             for (WeatherLocation location : newLocations) activeKeys.add(key(location));
             lastNotifiedAlert.keySet().retainAll(activeKeys);
+            unavailable.retainAll(activeKeys);
         }
 
         private List<WeatherLocation> getLocations() {
@@ -581,11 +600,13 @@ public final class WM_W {
                     System.out.printf(Locale.ROOT, "[WM_W] %s | %.1f C | %s | lluvia=%s | alerta=%s%n",
                             location.displayName(), reading.temperatureC, reading.weatherMain,
                             reading.rain ? "SI" : "NO", reading.adverse ? "SI" : "NO");
+                    if (unavailable.contains(key(location)) && notifier.reportAvailability(location, true)) unavailable.remove(key(location));
                     updateAlertState(location, reading);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     return;
                 } catch (Exception e) {
+                    if (!unavailable.contains(key(location)) && notifier.reportAvailability(location, false)) unavailable.add(key(location));
                     System.err.println("[WM_W] Imposible acceder al clima para " + location.displayName()
                             + ". Conexión con OpenWeather no disponible: " + e.getMessage()
                             + ". Se conserva el ultimo estado conocido.");

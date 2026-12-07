@@ -1,0 +1,32 @@
+services:
+  monitor:
+    build:
+      context: ..
+      dockerfile: WM_WS/Dockerfile
+    environment:
+      WM_ROLE: monitor
+      WM_CENTRAL_HOST: ${WM_PUBLIC_HOST:-13.50.182.141}
+      WM_REGISTRY_URL: https://${WM_PUBLIC_HOST:-13.50.182.141}:8443
+      WM_WS_ID: ${WM_WS_ID:?Configura WM_WS_ID}
+      WM_WS_LOCATION: ${WM_WS_LOCATION:-Alicante, ES}
+      WM_MOTOR_BIND: 127.0.0.1
+      WM_AUTO_REGISTER: "true"
+      JAVA_TOOL_OPTIONS: -Djavax.net.ssl.trustStore=/trust/registry-trust.p12 -Djavax.net.ssl.trustStorePassword=changeit
+    volumes:
+      - monitor-state:/data
+      - ./registry-trust.p12:/trust/registry-trust.p12:ro
+    stdin_open: true
+    tty: true
+  engine:
+    build:
+      context: ..
+      dockerfile: WM_WS/Dockerfile
+    network_mode: service:monitor
+    environment:
+      WM_ROLE: engine
+      WM_MONITOR_HOST: 127.0.0.1
+    volumes:
+      - engine-state:/data
+volumes:
+  monitor-state:
+  engine-state:
