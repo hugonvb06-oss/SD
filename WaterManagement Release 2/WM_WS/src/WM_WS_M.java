@@ -254,7 +254,7 @@ public final class WM_WS_M {
             System.out.println("[REGISTRY] " + mensajeSeguridad + " (token=" + acortarToken(this.credencialRegistry) + ")");
             return null;
         } catch (Exception e) {
-            String msg = "Error conectando con WM_Registry (" + endpoint + "): " + mensajeCorto(e);
+            String msg = "WM_Registry no responde (" + endpoint + "): " + mensajeCorto(e);
             mensajeSeguridad = msg;
             System.err.println("[REGISTRY] " + msg);
             return msg;
@@ -340,6 +340,13 @@ public final class WM_WS_M {
                 mensajeSeguridad = "Autenticación denegada por WM_Central: " + detalle;
                 System.err.println("[CENTRAL] " + mensajeSeguridad);
                 s.close();
+                // Si la credencial caducó o la WS no está dada de alta, y se activó el
+                // registro automático, se reintenta el alta en WM_Registry.
+                if ((detalle.contains("TOKEN_CADUCADO") || detalle.contains("WS_NO_REGISTRADA_EN_REGISTRY"))
+                        && Boolean.parseBoolean(Parametros.env("WM_AUTO_REGISTER", "false"))) {
+                    System.err.println("[CENTRAL] Credencial caducada o inexistente; reintentando alta en WM_Registry...");
+                    registrarEnRegistry();
+                }
                 return false;
             }
 
@@ -388,9 +395,16 @@ public final class WM_WS_M {
         String tramaRespuesta = WireProtocol.leerTrama(entradaCentral);
         WireProtocol.enviarControl(salidaCentral, WireProtocol.ACK);
 
-        String respuesta = WireProtocol.esTramaCifrada(tramaRespuesta)
-                ? WireProtocol.descifrar(tramaRespuesta, claveSimetrica)
-                : tramaRespuesta;
+        String respuesta;
+        try {
+            respuesta = WireProtocol.esTramaCifrada(tramaRespuesta)
+                    ? WireProtocol.descifrar(tramaRespuesta, claveSimetrica)
+                    : tramaRespuesta;
+        } catch (IOException e) {
+            mensajeSeguridad = "Mensajes con WM_Central no comprensibles (clave simétrica no válida): " + mensajeCorto(e);
+            System.err.println("[SEGURIDAD] " + mensajeSeguridad);
+            throw e;
+        }
 
         if (respuesta != null && (respuesta.contains("KEY_REVOKED") || respuesta.contains("KEY_INVALID"))) {
             manejarClaveRevocadaPorCentral();

@@ -46,6 +46,7 @@ public final class BaseDatos implements AutoCloseable {
                         + "estado TEXT NOT NULL DEFAULT 'DESCONECTADA', "
                         + "cant_agua REAL NOT NULL DEFAULT 0, "
                         + "credencial_hash TEXT, "
+                        + "credencial_expira TEXT, "
                         + "registrada INTEGER NOT NULL DEFAULT 0, "
                         + "clave_simetrica TEXT, "
                         + "clave_revocada INTEGER NOT NULL DEFAULT 0, "
@@ -81,6 +82,7 @@ public final class BaseDatos implements AutoCloseable {
             asegurarColumna("WS", "estado", "TEXT NOT NULL DEFAULT 'DESCONECTADA'");
             asegurarColumna("WS", "cant_agua", "REAL NOT NULL DEFAULT 0");
             asegurarColumna("WS", "credencial_hash", "TEXT");
+            asegurarColumna("WS", "credencial_expira", "TEXT");
             asegurarColumna("WS", "registrada", "INTEGER NOT NULL DEFAULT 0");
             asegurarColumna("WS", "clave_simetrica", "TEXT");
             asegurarColumna("WS", "clave_revocada", "INTEGER NOT NULL DEFAULT 0");
@@ -156,6 +158,27 @@ public final class BaseDatos implements AutoCloseable {
         } catch (SQLException e) {
             System.err.println("Error leyendo credencial_hash de WS: " + e.getMessage());
             return null;
+        }
+    }
+
+    /** Indica si la credencial emitida por WM_Registry para esta WS ya ha caducado. */
+    public synchronized boolean credencialCaducada(int id) {
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "SELECT credencial_expira FROM WS WHERE id_ws=? AND registrada=1")) {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return false;
+                String expira = rs.getString("credencial_expira");
+                if (expira == null || expira.trim().isEmpty()) return false;
+                try {
+                    return Instant.parse(expira.trim()).isBefore(Instant.now());
+                } catch (Exception e) {
+                    return true; // fecha ilegible => tratar como caducada
+                }
+            }
+        } catch (SQLException e) {
+            System.err.println("Error comprobando caducidad de credencial de WS: " + e.getMessage());
+            return false;
         }
     }
 

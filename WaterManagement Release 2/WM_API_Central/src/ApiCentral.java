@@ -62,7 +62,8 @@ public final class ApiCentral {
     public static void main(String[] args) throws Exception {
         int puerto = args.length >= 1 ? Integer.parseInt(args[0].trim())
                 : envInt("WM_API_PORT", 8080);
-        String rutaBd = args.length >= 2 ? args[1].trim() : buscarRutaBaseDatos();
+        String rutaBd = args.length >= 2 ? args[1].trim()
+                : env("WM_DB_PATH", buscarRutaBaseDatos());
 
         ApiCentral api = new ApiCentral(rutaBd, puerto);
         api.iniciar();

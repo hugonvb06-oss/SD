@@ -1,7 +1,7 @@
 import java.awt.GraphicsEnvironment;
 import java.util.Locale;
 
-/** Decides whether a graphical interface can be used in this environment. */
+
 final class UiSupport {
 
     private UiSupport() { }
