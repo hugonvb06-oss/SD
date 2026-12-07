@@ -1,6 +1,8 @@
 services:
   weather:
     build: .
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     env_file: .env
     stdin_open: true
     tty: true

@@ -372,3 +372,7 @@ El operario solicita un riego a la WS 77 y recibe los eventos `AUTHORIZED`, `STA
 ## Comprobación local de la pérdida de OpenWeather
 
 Durante la prueba se simuló HTTP 503 en el proveedor. WM_W conservó el estado meteorológico anterior y comunicó la incidencia. SQLite registró una sola entrada OPENWEATHER_NO_DISPONIBLE durante el fallo y una OPENWEATHER_RESTABLECIDO al volver las lecturas. El panel consulta estos eventos mediante la auditoría de API Central.
+
+## Verificación en EC2
+
+Se construyeron las imágenes de Central, Registry, API Central y Front. Se verificó una copia de SQLite antes del cambio. Desde el portátil, una estación de prueba se registró mediante HTTPS, se autenticó en Central, mostró una clave de sesión activa en la API y se dio de baja. WM_W consultó OpenWeather y AWS aceptó el aviso. El panel respondió HTTP 200 a través del túnel SSH. El riego con dos equipos de laboratorio y las capturas del escenario definitivo quedan por obtener.

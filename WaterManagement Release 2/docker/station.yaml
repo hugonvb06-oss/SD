@@ -6,7 +6,7 @@ services:
     environment:
       WM_ROLE: monitor
       WM_CENTRAL_HOST: ${WM_PUBLIC_HOST:-13.50.182.141}
-      WM_REGISTRY_URL: https://${WM_PUBLIC_HOST:-13.50.182.141}:8443
+      WM_REGISTRY_URL: ${WM_REGISTRY_URL:-https://host.docker.internal:8443}
       WM_WS_ID: ${WM_WS_ID:?Configura WM_WS_ID}
       WM_WS_LOCATION: ${WM_WS_LOCATION:-Alicante, ES}
       WM_MOTOR_BIND: 127.0.0.1
@@ -15,6 +15,8 @@ services:
     volumes:
       - monitor-state:/data
       - ./registry-trust.p12:/trust/registry-trust.p12:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     stdin_open: true
     tty: true
   engine:

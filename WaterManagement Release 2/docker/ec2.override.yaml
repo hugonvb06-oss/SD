@@ -1,0 +1,32 @@
+services:
+  central:
+    image: wmreview-central
+    mem_limit: 256m
+    environment:
+      JAVA_TOOL_OPTIONS: -Xmx112m -XX:ActiveProcessorCount=2
+      WM_AUDIT_LOG_PATH: /data/auditoria.log
+  registry:
+    image: wmreview-registry
+    mem_limit: 192m
+    environment:
+      JAVA_TOOL_OPTIONS: -Xmx80m -XX:ActiveProcessorCount=2
+      WM_REGISTRY_CERT_SAN: SAN=dns:registry,dns:localhost,ip:127.0.0.1,dns:host.docker.internal,ip:13.50.182.141
+      WM_REGISTRY_KEYSTORE_PASSWORD: ${WM_REGISTRY_KEYSTORE_PASSWORD:?}
+    ports: !override
+      - "127.0.0.1:8443:8443"
+  api-central:
+    image: wmreview-api-central
+    mem_limit: 192m
+    environment:
+      JAVA_TOOL_OPTIONS: -Xmx80m -XX:ActiveProcessorCount=2
+    ports: !override
+      - "127.0.0.1:8080:8080"
+  front:
+    image: wmreview-front
+    mem_limit: 96m
+    ports: !override
+      - "127.0.0.1:3000:3000"
+networks:
+  default:
+    name: docker_default
+    external: true

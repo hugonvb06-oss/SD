@@ -267,3 +267,27 @@ En el PC 1 construir el FO desde la raíz de Release 2 con
 `docker build -f WM_FO/Dockerfile -t wm-fo .` y abrir una terminal por operario:
 `docker run --rm -it -e WM_FO_ID=1 -e WM_KAFKA_HOST=13.50.182.141 -e WM_KAFKA_PORT=19092 wm-fo`.
 Registrar antes ese ID desde el menú de Central.
+
+### EC2 en uso y acceso desde el laboratorio
+
+El proyecto `wm2` utiliza `docker/ec2.override.yaml` y la red Docker existente
+`docker_default`, donde ya funciona Kafka. En el directorio de despliegue de EC2,
+`ec2.env` contiene la ruta de SQLite, el SAN público y la contraseña privada del Registry.
+Para reconstruir y actualizar los servicios usar, desde ese directorio:
+
+```sh
+docker compose -p wmreview -f docker/docker-compose.yml build central registry api-central front
+docker compose --env-file ec2.env -p wm2 -f docker/docker-compose.yml -f docker/ec2.override.yaml up -d --no-deps --no-build central registry api-central front
+```
+
+Front, API y Registry escuchan en loopback en EC2. Para abrir el panel desde un
+equipo autorizado, mantener una terminal con el túnel abierto y visitar
+`http://127.0.0.1:3000` en el navegador:
+
+```sh
+ssh -N -i RUTA_DE_LA_CLAVE -L 3000:127.0.0.1:3000 -L 8080:127.0.0.1:8080 -L 8443:127.0.0.1:8443 ubuntu@13.50.182.141
+```
+
+En equipos Linux con Docker, el túnel para los contenedores debe escuchar en la
+dirección del host accesible desde Docker. Usar esa dirección al configurar el
+túnel y restringir el acceso a la máquina del laboratorio. El certificado activo incluye host.docker.internal. Copiar el certificado público actualizado desde /home/ubuntu/wm-release2-110c4a4/registry.crt e importarlo en el almacén del monitor antes de iniciar el PC 2.
