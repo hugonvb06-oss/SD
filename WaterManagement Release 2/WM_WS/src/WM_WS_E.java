@@ -251,6 +251,10 @@ public final class WM_WS_E {
     }
 
     private void ejecutarComando(String comando) {
+        if ("CENTRAL_KEY_ERROR".equals(comando)) {
+            System.err.println("[SEGURIDAD] Mensajes con WM_Central no comprensibles: clave incorrecta.");
+            return;
+        }
         String[] p = comando.split("\\|", -1);
         String tipo = p.length > 0 ? p[0].trim() : "";
         String idSolicitud = p.length > 1 ? p[1].trim() : "";

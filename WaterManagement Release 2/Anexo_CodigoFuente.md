@@ -7862,6 +7862,10 @@ public final class WM_WS_E {
     }
 
     private void ejecutarComando(String comando) {
+        if ("CENTRAL_KEY_ERROR".equals(comando)) {
+            System.err.println("[SEGURIDAD] Mensajes con WM_Central no comprensibles: clave incorrecta.");
+            return;
+        }
         String[] p = comando.split("\\|", -1);
         String tipo = p.length > 0 ? p[0].trim() : "";
         String idSolicitud = p.length > 1 ? p[1].trim() : "";
@@ -8686,10 +8690,15 @@ public final class WM_WS_M {
         } catch (IOException e) {
             mensajeSeguridad = "Mensajes con WM_Central no comprensibles (clave simétrica no válida): " + mensajeCorto(e);
             System.err.println("[SEGURIDAD] " + mensajeSeguridad);
+            motor.encolarComando("CENTRAL_KEY_ERROR");
             throw e;
         }
 
-        if (respuesta != null && (respuesta.contains("KEY_REVOKED") || respuesta.contains("KEY_INVALID"))) {
+        if (respuesta != null && respuesta.contains("KEY_INVALID")) {
+            motor.encolarComando("CENTRAL_KEY_ERROR");
+            throw new IOException("Mensajes con WM_Central no comprensibles: clave incorrecta.");
+        }
+        if (respuesta != null && respuesta.contains("KEY_REVOKED")) {
             manejarClaveRevocadaPorCentral();
             return;
         }
