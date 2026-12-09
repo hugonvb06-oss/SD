@@ -1,11 +1,11 @@
 # WM_Central - servicio central (socket de monitores + Kafka + SQLite).
-# Contexto de compilacion: la carpeta WaterManagement
-#   docker build -f WM_Central/Dockerfile -t wm-central .
+# Contexto de compilacion: la carpeta WM_Central
+#   docker build -t wm-central .
 FROM maven:3.9-eclipse-temurin-11 AS build
 
 WORKDIR /src
-COPY WM_Central/pom.xml ./pom.xml
-COPY WM_Central/src ./src
+COPY pom.xml ./pom.xml
+COPY src ./src
 RUN mvn -B -DskipTests package
 
 FROM eclipse-temurin:11-jre
@@ -22,7 +22,6 @@ ENV WM_CENTRAL_PORT=5000 \
     WM_GUI=false
 
 RUN mkdir -p /data
-VOLUME ["/data"]
 EXPOSE 5000
 
 ENTRYPOINT ["java", "-jar", "/app/wm-central.jar"]
