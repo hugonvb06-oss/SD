@@ -3,7 +3,11 @@
 
 // URL base de API_Central. Se puede sobrescribir con ?api=http://IP:puerto
 const params = new URLSearchParams(window.location.search);
-const API_BASE = params.get('api') || (window.API_BASE || `${window.location.protocol}//${window.location.hostname}:8080`);
+const apiOrigin = new URL(window.location.origin);
+// En desarrollo local el Front escucha en 3000 y API_Central en 8080.
+// Tras Caddy, Front y /api/* comparten el mismo origen HTTPS.
+if (apiOrigin.port === '3000') apiOrigin.port = '8080';
+const API_BASE = params.get('api') || window.API_BASE || apiOrigin.origin;
 
 const INTERVALO_MS = 3000;
 
