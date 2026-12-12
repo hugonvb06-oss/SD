@@ -192,14 +192,35 @@ switch ($Module) {
             if ($newerSource) { $needsBuild = $true }
             if ((Get-Item -LiteralPath $pomPath).LastWriteTimeUtc -gt $jarTime) { $needsBuild = $true }
         }
+        $weatherArgs = @("-jar", $jarPath)
         if ($needsBuild) {
-            $maven = Get-Command mvn.cmd, mvn -ErrorAction SilentlyContinue | Select-Object -First 1
-            if (-not $maven) { throw "WM_W necesita compilarse, pero no encuentro Maven. Instala Maven y vuelve a ejecutar." }
-            Write-Host "Compilando WM_W con Maven..."
-            & $maven.Source -B -f $pomPath package
-            if ($LASTEXITCODE -ne 0) { throw "Maven no pudo compilar WM_W (código $LASTEXITCODE)." }
+            $javac = $null
+            if ($java -ne "java") {
+                $javac = Join-Path (Split-Path -Parent $java) "javac.exe"
+            }
+            if (-not $javac -or -not (Test-Path -LiteralPath $javac -PathType Leaf)) {
+                $compiler = Get-Command javac.exe -CommandType Application -ErrorAction SilentlyContinue
+                if ($compiler) {
+                    $javac = $compiler.Source
+                } elseif ($env:JAVA_HOME) {
+                    $javac = Join-Path $env:JAVA_HOME "bin\javac.exe"
+                }
+            }
+            if (-not $javac -or -not (Test-Path -LiteralPath $javac -PathType Leaf)) {
+                throw "No encuentro javac.exe. Añade el JDK al PATH o configura JAVA_HOME."
+            }
+
+            $classesDir = Join-Path $wmWDir "target\windows-classes"
+            $null = New-Item -ItemType Directory -Force -Path $classesDir
+            $sources = @(Get-ChildItem -LiteralPath $sourceDir -Recurse -Filter "*.java" -File |
+                ForEach-Object { $_.FullName })
+            Write-Host "Compilando WM_W con el JDK..."
+            & $javac --release 11 -encoding UTF-8 -cp $CP -d $classesDir @sources
+            if ($LASTEXITCODE -ne 0) { throw "No se pudo compilar WM_W (código $LASTEXITCODE)." }
+
+            $java = Join-Path (Split-Path -Parent $javac) "java.exe"
+            $weatherArgs = @("-cp", "$classesDir;$CP", "WM_W")
         }
-        if (-not (Test-Path -LiteralPath $jarPath)) { throw "No encuentro el ejecutable de WM_W: $jarPath" }
 
         Ensure-WmWAwsTunnel
         $env:WM_API_CENTRAL_URL = "http://localhost:8080"
@@ -207,8 +228,9 @@ switch ($Module) {
         $env:WM_OPENWEATHER_KEY_FILE = Join-Path $wmWDir "config\openweather.key"
         Write-Host "API_Central: $env:WM_API_CENTRAL_URL (túnel a AWS)"
         Write-Host "Abriendo WM_W. Configura la clave de OpenWeather y las ciudades desde su ventana."
-        & $java -jar $jarPath
-    }    "api-central" {
+        & $java @weatherArgs
+    }
+    "api-central" {
         # api-central [puerto] [rutaBD]
         $puerto = if ($RestArgs.Count -ge 1) { $RestArgs[0] } else { "8080" }
         $bd = if ($RestArgs.Count -ge 2) { $RestArgs[1] } else { "$ROOT\database\watermanagement.db" }
