@@ -20,6 +20,9 @@ import org.apache.kafka.common.serialization.StringSerializer;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -158,6 +161,27 @@ public final class ClienteKafkaOperario implements AutoCloseable {
         return System.currentTimeMillis() - referencia <= VENTANA_CENTRAL_VIVA_MS;
     }
 
+    private String serializarSolicitud(Map<String, Object> carga) throws IOException {
+        for (String servidor : servidoresKafka.split(",")) {
+            try {
+                URI broker = URI.create("tcp://" + servidor.trim());
+                if (broker.getHost() == null || broker.getPort() < 1) continue;
+                // Connect permite consultar la ruta elegida por el sistema sin enviar datagramas.
+                try (DatagramSocket ruta = new DatagramSocket()) {
+                    ruta.connect(InetAddress.getByName(broker.getHost()), broker.getPort());
+                    InetAddress ip = ruta.getLocalAddress();
+                    if (ip != null && !ip.isAnyLocalAddress()) {
+                        carga.put("clientIp", ip.getHostAddress());
+                        break;
+                    }
+                }
+            } catch (IOException | IllegalArgumentException ignored) {
+                // Si no se puede determinar la IP, Central conserva el identificador de respaldo.
+            }
+        }
+        return JSON.writeValueAsString(carga);
+    }
+
     public String solicitarRiego(int idWs, int duracionSegundos) throws Exception {
         if (idWs <= 0) {
             throw new IllegalArgumentException("El ID de la WS debe ser positivo.");
@@ -207,7 +231,7 @@ public final class ClienteKafkaOperario implements AutoCloseable {
             carga.put("requestId", idSolicitud);
             carga.put("operatorId", idOperario);
             carga.put("createdAt", Instant.now().toString());
-            String textoJson = JSON.writeValueAsString(carga);
+            String textoJson = serializarSolicitud(carga);
             productor.send(new ProducerRecord<>(TOPICO_SOLICITUDES, Integer.toString(idOperario), textoJson))
                     .get(TIMEOUT_ENVIO_SEGUNDOS, TimeUnit.SECONDS);
             System.out.println("Consulta de estado publicada en Kafka. ID: " + idSolicitud);
@@ -231,7 +255,7 @@ public final class ClienteKafkaOperario implements AutoCloseable {
         solicitudesPendientes.put(idSolicitud, cola);
 
         try {
-            String textoJson = JSON.writeValueAsString(carga);
+            String textoJson = serializarSolicitud(carga);
             ProducerRecord<String, String> registro = new ProducerRecord<>(
                     TOPICO_SOLICITUDES,
                     Integer.toString(idOperario),
