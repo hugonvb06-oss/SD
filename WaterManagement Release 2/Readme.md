@@ -1,3 +1,26 @@
+# Water Management (SD 26/27) — Release 2
+
+Ejecuta los comandos desde la carpeta `WaterManagement Release 2`. Compila una vez en cada PC y abre cada módulo en una ventana de CMD distinta. Central, API Central, Registry, Kafka y el Front ya se ejecutan en AWS.
+
+```cmd
+:: Ambos PCs — compilar
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+
+:: PC1 — operario de campo y control meteorológico
+powershell -ExecutionPolicy Bypass -File scripts\run.ps1 fo-aws 23
+powershell -ExecutionPolicy Bypass -File scripts\run.ps1 wm-w-aws
+
+:: PC2 — motor y monitor de la estación
+powershell -ExecutionPolicy Bypass -File scripts\run.ps1 ws-eng localhost 16000 state
+powershell -ExecutionPolicy Bypass -File scripts\run.ps1 ws-mon-aws 16000 localhost 5000 77 "Alicante, ES" 12.0
+```
+
+Usa un ID de operario registrado (`23` en el ejemplo) y el ID de tu estación (`77` en el ejemplo). Deja abiertas las ventanas SSH que abre el lanzador mientras haces las pruebas.
+
+**Panel web:** [Abrir Water Management](https://13-50-182-141.sslip.io).
+
+---
+
 # Water Management (SD 26/27 - Release 1)
 
 Sistema de gestión de riego inteligente distribuido en tres procesos independientes:
