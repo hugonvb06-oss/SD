@@ -199,7 +199,7 @@ switch ($Module) {
                 $javac = Join-Path (Split-Path -Parent $java) "javac.exe"
             }
             if (-not $javac -or -not (Test-Path -LiteralPath $javac -PathType Leaf)) {
-                $compiler = Get-Command javac.exe -CommandType Application -ErrorAction SilentlyContinue
+                $compiler = Get-Command javac.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
                 if ($compiler) {
                     $javac = $compiler.Source
                 } elseif ($env:JAVA_HOME) {
