@@ -20,15 +20,32 @@ function Test-LocalPort([int]$Port) {
     finally { $client.Dispose() }
 }
 
+function Get-LocalPortOwner([int]$Port) {
+    try {
+        $connections = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop
+        $names = @()
+        foreach ($connection in $connections) {
+            $process = Get-Process -Id $connection.OwningProcess -ErrorAction SilentlyContinue
+            if ($process) { $names += $process.ProcessName }
+        }
+        return (($names | Select-Object -Unique) -join ",")
+    } catch { return "" }
+}
+
 function Ensure-WsAwsTunnel {
     $centralReady = Test-LocalPort 5000
     $registryReady = Test-LocalPort 8443
     if ($centralReady -and $registryReady) {
-        Write-Host "Túnel local a Central (5000) y Registry (8443) ya disponible."
-        return
+        $centralOwner = Get-LocalPortOwner 5000
+        $registryOwner = Get-LocalPortOwner 8443
+        if ($centralOwner -eq "ssh" -and $registryOwner -eq "ssh") {
+            Write-Host "Túnel SSH a Central (5000) y Registry (8443) ya disponible."
+            return
+        }
+        throw "Los puertos locales 5000/8443 ya están ocupados, pero no parecen pertenecer a un túnel SSH (procesos: '$centralOwner' y '$registryOwner'). Cierra esos servicios y vuelve a ejecutar."
     }
     if ($centralReady -or $registryReady) {
-        throw "El puerto local 5000 o 8443 ya está ocupado, pero no están los dos túneles. Cierra el servicio que ocupa el puerto y vuelve a ejecutar."
+        throw "El puerto local 5000 o 8443 está ocupado y falta el otro. Cierra el servicio que ocupa el puerto y vuelve a ejecutar."
     }
     if (-not (Test-Path -LiteralPath $AWS_KEY)) {
         throw "No encuentro la clave SSH '$AWS_KEY'. Define WM_AWS_SSH_KEY con la ruta correcta."
@@ -38,25 +55,37 @@ function Ensure-WsAwsTunnel {
 
     $argLine = "-N -o ExitOnForwardFailure=yes -i `"$AWS_KEY`" -L 5000:127.0.0.1:5000 -L 8443:127.0.0.1:8443 ubuntu@$AWS_HOST"
     $tunnel = Start-Process -FilePath $ssh.Source -ArgumentList $argLine -PassThru -WindowStyle Normal
-    Write-Host "Túnel SSH abierto en otra ventana (PID $($tunnel.Id)); déjala abierta mientras uses WM_WS_M."
+    Write-Host "SSH iniciado en otra ventana (PID $($tunnel.Id)). Si pregunta por la huella del servidor, confirma allí."
 
     for ($i = 0; $i -lt 30; $i++) {
         Start-Sleep -Seconds 1
-        if ($tunnel.HasExited) { throw "SSH terminó con código $($tunnel.ExitCode). Revisa la ventana del túnel y la clave." }
-        if ((Test-LocalPort 5000) -and (Test-LocalPort 8443)) { return }
+        if ($tunnel.HasExited) { throw "SSH terminó con código $($tunnel.ExitCode). Revisa la ventana SSH, la huella del servidor y la clave '$AWS_KEY'." }
+        if ((Test-LocalPort 5000) -and (Test-LocalPort 8443)) {
+            Write-Host "Túnel listo: localhost:5000 -> Central AWS; localhost:8443 -> Registry AWS."
+            return
+        }
     }
-    throw "No se abrieron los puertos del túnel. Revisa la ventana SSH (puede pedir confirmar la huella del servidor) y vuelve a ejecutar."
+    throw "SSH no abrió los puertos 5000 y 8443 en 30 segundos. Revisa la ventana SSH para ver el error exacto."
+}
+
+function Find-Keytool {
+    $candidates = @()
+    if ($env:JAVA_HOME) { $candidates += (Join-Path $env:JAVA_HOME "bin\keytool.exe") }
+    foreach ($commandName in @("java.exe", "javac.exe", "keytool.exe")) {
+        $command = Get-Command $commandName -ErrorAction SilentlyContinue
+        if ($command -and $command.Source) {
+            $candidates += (Join-Path (Split-Path -Parent $command.Source) "keytool.exe")
+        }
+    }
+    $candidates += "C:\Program Files\Java\jdk-23\bin\keytool.exe"
+    foreach ($candidate in ($candidates | Select-Object -Unique)) {
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    throw "No encuentro keytool.exe. Instala un JDK (no basta con Java Runtime) o define JAVA_HOME apuntando a la carpeta del JDK."
 }
 
 function Configure-RegistryTrust {
-    $keytool = Join-Path $env:JAVA_HOME "bin\keytool.exe"
-    if (-not (Test-Path -LiteralPath $keytool)) { $keytool = "C:\Program Files\Java\jdk-23\bin\keytool.exe" }
-    if (-not (Test-Path -LiteralPath $keytool)) {
-        $keytoolCommand = Get-Command keytool.exe -ErrorAction SilentlyContinue
-        if (-not $keytoolCommand) { throw "No encuentro keytool.exe. Instala un JDK y vuelve a ejecutar." }
-        $keytool = $keytoolCommand.Source
-    }
-
+    $keytool = Find-Keytool
     $certFile = Join-Path $env:TEMP "wm-registry.cer"
     $trustStore = Join-Path $env:USERPROFILE ".wm-registry-trust.p12"
     $tcp = [System.Net.Sockets.TcpClient]::new("localhost", 8443)
@@ -70,18 +99,24 @@ function Configure-RegistryTrust {
         if (-not $ssl.RemoteCertificate) { throw "El Registry no presentó un certificado TLS." }
         $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($ssl.RemoteCertificate)
         [System.IO.File]::WriteAllBytes($certFile, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+    } catch {
+        throw "No pude leer el certificado de localhost:8443. Comprueba que el túnel SSH está abierto. Detalle: $($_.Exception.Message)"
     } finally {
         $ssl.Dispose()
         $tcp.Dispose()
     }
 
     if (Test-Path -LiteralPath $trustStore) {
-        & $keytool -delete -alias wm-registry -keystore $trustStore -storetype PKCS12 -storepass changeit 2>$null
+        $null = & $keytool -delete -alias wm-registry -keystore $trustStore -storetype PKCS12 -storepass changeit 2>&1
     }
-    & $keytool -importcert -noprompt -alias wm-registry -file $certFile -keystore $trustStore -storetype PKCS12 -storepass changeit
-    if ($LASTEXITCODE -ne 0) { throw "keytool no pudo importar el certificado del Registry." }
+    $importOutput = & $keytool -importcert -noprompt -alias wm-registry -file $certFile -keystore $trustStore -storetype PKCS12 -storepass changeit 2>&1
+    $importExitCode = $LASTEXITCODE
+    if ($importExitCode -ne 0) {
+        $detail = ($importOutput | Out-String).Trim()
+        throw "keytool no pudo importar el certificado '$certFile' usando '$keytool'. Detalle: $detail"
+    }
     $env:JAVA_TOOL_OPTIONS = "-Djavax.net.ssl.trustStore=$trustStore -Djavax.net.ssl.trustStorePassword=changeit"
-    Write-Host "Certificado del Registry configurado para Java en el perfil de este usuario."
+    Write-Host "Certificado Registry importado. keytool: $keytool"
 }
 
 switch ($Module) {
