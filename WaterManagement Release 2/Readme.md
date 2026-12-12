@@ -18,6 +18,8 @@ powershell -ExecutionPolicy Bypass -File scripts\run.ps1 ws-mon-aws 16000 localh
 
 Usa un ID de operario registrado (`23` en el ejemplo) y el ID de tu estación (`77` en el ejemplo). Deja abiertas las ventanas SSH que abre el lanzador mientras haces las pruebas.
 
+**Ventana de WM_Central:** descarga [TigerVNC Viewer](https://sourceforge.net/projects/tigervnc/). Ejecuta `central-vnc 5901` con el comando del bloque anterior, deja la consola abierta y conecta el visor a `localhost::5901`. Si usas otro puerto local, indica ese mismo puerto en el visor.
+
 **Panel web:** [Abrir Water Management](https://13-50-182-141.sslip.io).
 
 ---
