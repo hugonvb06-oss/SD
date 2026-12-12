@@ -25,7 +25,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Scanner;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -124,14 +123,19 @@ public final class WM_W {
             System.out.println("Fichero de ciudades: " + citiesFile);
             System.out.println("Ciudades cargadas: " + resolved.size());
             System.out.println("====================================================");
-            runMenu(openWeather, repository, monitor, scheduler);
+            Controls controls = new Controls(openWeather, repository, monitor);
+            if (WeatherFrame.enabled()) {
+                javax.swing.SwingUtilities.invokeLater(() ->
+                        new WeatherFrame(controls, centralBaseUrl, intervalMs, scheduler::shutdownNow).setVisible(true));
+            } else {
+                runMenu(controls, scheduler);
+            }
         } catch (IOException e) {
             System.err.println("No se pudo iniciar WM_W: " + e.getMessage());
         }
     }
 
-    private static void runMenu(OpenWeatherClient openWeather, CityRepository repository,
-                                WeatherMonitor monitor, ScheduledExecutorService scheduler) {
+    private static void runMenu(Controls controls, ScheduledExecutorService scheduler) {
         try (Scanner scanner = new Scanner(System.in, StandardCharsets.UTF_8.name())) {
             boolean running = true;
             while (running) {
@@ -142,16 +146,16 @@ public final class WM_W {
                 try {
                     switch (option) {
                         case "1":
-                            showLocations(monitor.getLocations());
+                            showLocations(controls.locations());
                             break;
                         case "2":
-                            addLocation(scanner, openWeather, repository, monitor);
+                            addLocation(scanner, controls);
                             break;
                         case "3":
-                            modifyLocation(scanner, openWeather, repository, monitor);
+                            modifyLocation(scanner, controls);
                             break;
                         case "4":
-                            removeLocation(scanner, repository, monitor);
+                            removeLocation(scanner, controls);
                             break;
                         case "5":
                             System.out.println("Intervalo configurado: " + env("WM_WEATHER_INTERVAL_MS", "4000") + " ms");
@@ -169,8 +173,7 @@ public final class WM_W {
                             if (nuevaClave.isEmpty()) {
                                 System.out.println("La API key no puede estar vacia.");
                             } else {
-                                apiKeyActual = nuevaClave;
-                                guardarApiKeyEnArchivo(nuevaClave);
+                                Controls.setApiKey(nuevaClave);
                                 System.out.println("API key actualizada en tiempo de ejecucion (sin reiniciar WM_W).");
                             }
                             break;
@@ -214,8 +217,7 @@ public final class WM_W {
         }
     }
 
-    private static void addLocation(Scanner scanner, OpenWeatherClient openWeather,
-                                    CityRepository repository, WeatherMonitor monitor) throws IOException, InterruptedException {
+    private static void addLocation(Scanner scanner, Controls controls) throws IOException, InterruptedException {
         System.out.print("Ciudad (recomendado: Ciudad, codigo de pais; ej. Alicante, ES): ");
         if (!scanner.hasNextLine()) return;
         String query = scanner.nextLine().trim();
@@ -223,21 +225,11 @@ public final class WM_W {
             System.out.println("La ciudad no puede estar vacia.");
             return;
         }
-        WeatherLocation location = openWeather.resolveCity(query);
-        List<WeatherLocation> locations = new ArrayList<>(monitor.getLocations());
-        if (containsQuery(locations, location.getQuery())) {
-            System.out.println("Esa ciudad ya esta monitorizada.");
-            return;
-        }
-        locations.add(location);
-        repository.save(locations);
-        monitor.replaceLocations(locations);
-        System.out.println("Ciudad anadida: " + location.displayName() + ". Se consultara en el siguiente ciclo.");
+        System.out.println(controls.saveCity(null, query));
     }
 
-    private static void modifyLocation(Scanner scanner, OpenWeatherClient openWeather,
-                                       CityRepository repository, WeatherMonitor monitor) throws IOException, InterruptedException {
-        List<WeatherLocation> locations = new ArrayList<>(monitor.getLocations());
+    private static void modifyLocation(Scanner scanner, Controls controls) throws IOException, InterruptedException {
+        List<WeatherLocation> locations = controls.locations();
         if (locations.isEmpty()) {
             System.out.println("No hay ciudades que modificar.");
             return;
@@ -257,22 +249,11 @@ public final class WM_W {
             System.out.println("La ciudad no puede estar vacia.");
             return;
         }
-        WeatherLocation replacement = openWeather.resolveCity(query);
-        for (int i = 0; i < locations.size(); i++) {
-            if (i != index && sameQuery(locations.get(i).getQuery(), replacement.getQuery())) {
-                System.out.println("La ciudad indicada ya esta en la lista.");
-                return;
-            }
-        }
-        locations.set(index, replacement);
-        repository.save(locations);
-        monitor.replaceLocations(locations);
-        System.out.println("Ciudad modificada: " + replacement.displayName());
+        System.out.println(controls.saveCity(locations.get(index), query));
     }
 
-    private static void removeLocation(Scanner scanner, CityRepository repository,
-                                       WeatherMonitor monitor) throws IOException {
-        List<WeatherLocation> locations = new ArrayList<>(monitor.getLocations());
+    private static void removeLocation(Scanner scanner, Controls controls) throws IOException, InterruptedException {
+        List<WeatherLocation> locations = controls.locations();
         if (locations.isEmpty()) {
             System.out.println("No hay ciudades que eliminar.");
             return;
@@ -285,10 +266,77 @@ public final class WM_W {
             System.out.println("Numero no valido.");
             return;
         }
-        WeatherLocation removed = locations.remove(index);
-        repository.save(locations);
-        monitor.replaceLocations(locations);
-        System.out.println("Ciudad eliminada: " + removed.displayName());
+        System.out.println(controls.removeCity(locations.get(index)));
+    }
+
+    static final class Controls {
+        private final OpenWeatherClient openWeather;
+        private final CityRepository repository;
+        private final WeatherMonitor monitor;
+
+        private Controls(OpenWeatherClient openWeather, CityRepository repository, WeatherMonitor monitor) {
+            this.openWeather = openWeather;
+            this.repository = repository;
+            this.monitor = monitor;
+        }
+
+        List<WeatherLocation> locations() { return monitor.getLocations(); }
+
+        String saveCity(WeatherLocation original, String query) throws IOException, InterruptedException {
+            query = query.trim();
+            if (query.isEmpty()) throw new IOException("Escribe una ciudad.");
+            if (!hasApiKey()) throw new IOException("Configura primero la clave de OpenWeather.");
+            List<WeatherLocation> cities = locations();
+            int index = original == null ? cities.size() : cities.indexOf(original);
+            if (index < 0) throw new IOException("La ciudad seleccionada ya no está en la lista.");
+            for (WeatherLocation city : cities) {
+                if (city != original && sameQuery(city.getQuery(), query)) {
+                    throw new IOException("Esa ciudad ya está monitorizada.");
+                }
+            }
+            if (original != null && sameQuery(original.getQuery(), query)) return "La ciudad sigue monitorizada.";
+            WeatherLocation city = openWeather.resolveCity(query);
+            if (original == null) cities.add(city);
+            else cities.set(index, city);
+            monitor.saveLocations(repository, cities, original);
+            return (original == null ? "Ciudad añadida: " : "Ciudad modificada: ") + city.displayName();
+        }
+
+        String removeCity(WeatherLocation city) throws IOException, InterruptedException {
+            List<WeatherLocation> cities = locations();
+            if (!cities.remove(city)) throw new IOException("La ciudad seleccionada ya no está en la lista.");
+            monitor.saveLocations(repository, cities, city);
+            return "Ciudad eliminada: " + city.displayName();
+        }
+
+        boolean hasApiKey() { return !apiKeyActual.isEmpty(); }
+
+        static String setApiKey(String key) throws IOException {
+            key = key.trim();
+            if (key.isEmpty()) throw new IOException("La clave no puede estar vacía.");
+            Path path = ficheroApiKey();
+            Files.createDirectories(path.getParent());
+            Files.write(path, key.getBytes(StandardCharsets.UTF_8));
+            apiKeyActual = key;
+            return "Clave de OpenWeather guardada.";
+        }
+
+        CityStatus status(WeatherLocation city) {
+            return monitor.statuses.getOrDefault(city, CityStatus.WAITING);
+        }
+    }
+
+    static final class CityStatus {
+        static final CityStatus WAITING = new CityStatus(null, false, false);
+        final WeatherReading reading;
+        final boolean weatherFailed;
+        final boolean sent;
+
+        CityStatus(WeatherReading reading, boolean weatherFailed, boolean sent) {
+            this.reading = reading;
+            this.weatherFailed = weatherFailed;
+            this.sent = sent;
+        }
     }
 
     private static int parseIndex(String value, int size) {
@@ -298,13 +346,6 @@ public final class WM_W {
         } catch (NumberFormatException e) {
             return -1;
         }
-    }
-
-    private static boolean containsQuery(List<WeatherLocation> locations, String query) {
-        for (WeatherLocation location : locations) {
-            if (sameQuery(location.getQuery(), query)) return true;
-        }
-        return false;
     }
 
     private static boolean sameQuery(String first, String second) {
@@ -339,18 +380,6 @@ public final class WM_W {
             System.err.println("No se pudo leer la API key desde " + fichero + ": " + e.getMessage());
         }
         return "";
-    }
-
-    /** Persiste la API key en el fichero para que se cargue en siguientes arranques. */
-    private static void guardarApiKeyEnArchivo(String clave) {
-        try {
-            Path fichero = ficheroApiKey();
-            if (fichero.getParent() != null) Files.createDirectories(fichero.getParent());
-            Files.write(fichero, clave.trim().getBytes(StandardCharsets.UTF_8));
-            System.out.println("API key guardada en " + fichero);
-        } catch (Exception e) {
-            System.err.println("No se pudo guardar la API key en " + ficheroApiKey() + ": " + e.getMessage());
-        }
     }
 
     private static String acortarClave(String clave) {
@@ -523,6 +552,15 @@ public final class WM_W {
             return false;
         }
 
+        private void remove(String city) throws IOException, InterruptedException {
+            String body = JSON.writeValueAsString(Map.of("ciudad", city));
+            HttpRequest request = HttpRequest.newBuilder(URI.create(endpoint))
+                    .timeout(Duration.ofSeconds(7)).header("Content-Type", "application/json")
+                    .method("DELETE", HttpRequest.BodyPublishers.ofString(body)).build();
+            int status = client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
+            if (status != 200) throw new IOException("API Central no retiró " + city + " (HTTP " + status + ").");
+        }
+
         private boolean notify(WeatherLocation location, WeatherReading reading, boolean active) {
             // Contrato real de API_Central (ApiCentral.java): PUT /api/alerta
             // { ciudad, alerta, motivo, temperatura, lluvia }
@@ -563,7 +601,8 @@ public final class WM_W {
         private final OpenWeatherClient openWeather;
         private final CentralNotifier notifier;
         private final long intervalMs;
-        private final CopyOnWriteArrayList<WeatherLocation> locations = new CopyOnWriteArrayList<>();
+        private volatile List<WeatherLocation> locations = List.of();
+        private final Map<WeatherLocation, CityStatus> statuses = new ConcurrentHashMap<>();
         private final java.util.Set<String> unavailable = ConcurrentHashMap.newKeySet();
         private final Map<String, Boolean> lastNotifiedAlert = new ConcurrentHashMap<>();
 
@@ -573,9 +612,19 @@ public final class WM_W {
             this.intervalMs = intervalMs;
         }
 
+        private synchronized void saveLocations(CityRepository repository, List<WeatherLocation> next,
+                                                WeatherLocation removed) throws IOException, InterruptedException {
+            if (removed != null) {
+                lastNotifiedAlert.remove(key(removed));
+                notifier.remove(removed.getQuery());
+            }
+            repository.save(next);
+            replaceLocations(next);
+        }
+
         private void replaceLocations(List<WeatherLocation> newLocations) {
-            locations.clear();
-            locations.addAll(newLocations);
+            locations = List.copyOf(newLocations);
+            statuses.keySet().retainAll(newLocations);
             List<String> activeKeys = new ArrayList<>();
             for (WeatherLocation location : newLocations) activeKeys.add(key(location));
             lastNotifiedAlert.keySet().retainAll(activeKeys);
@@ -594,7 +643,9 @@ public final class WM_W {
                 return;
             }
             long started = System.currentTimeMillis();
+            statuses.keySet().retainAll(locations);
             for (WeatherLocation location : snapshot) {
+                if (!locations.contains(location)) continue;
                 try {
                     WeatherReading reading = openWeather.currentWeather(location);
                     System.out.printf(Locale.ROOT, "[WM_W] %s | %.1f C | %s | lluvia=%s | alerta=%s%n",
@@ -602,10 +653,14 @@ public final class WM_W {
                             reading.rain ? "SI" : "NO", reading.adverse ? "SI" : "NO");
                     if (unavailable.contains(key(location)) && notifier.reportAvailability(location, true)) unavailable.remove(key(location));
                     updateAlertState(location, reading);
+                    boolean sent = Boolean.valueOf(reading.adverse).equals(lastNotifiedAlert.get(key(location)));
+                    if (locations.contains(location)) statuses.put(location, new CityStatus(reading, false, sent));
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     return;
                 } catch (Exception e) {
+                    CityStatus last = statuses.getOrDefault(location, CityStatus.WAITING);
+                    if (locations.contains(location)) statuses.put(location, new CityStatus(last.reading, true, last.sent));
                     if (!unavailable.contains(key(location)) && notifier.reportAvailability(location, false)) unavailable.add(key(location));
                     System.err.println("[WM_W] Imposible acceder al clima para " + location.displayName()
                             + ". Conexión con OpenWeather no disponible: " + e.getMessage()
@@ -619,7 +674,8 @@ public final class WM_W {
             }
         }
 
-        private void updateAlertState(WeatherLocation location, WeatherReading reading) {
+        private synchronized void updateAlertState(WeatherLocation location, WeatherReading reading) {
+            if (!locations.contains(location)) return;
             String key = key(location);
             Boolean previous = lastNotifiedAlert.get(key);
             if (reading.adverse) {
@@ -687,16 +743,16 @@ public final class WM_W {
         }
     }
 
-    private static final class WeatherReading {
-        private final double temperatureC;
-        private final String weatherMain;
-        private final String description;
-        private final boolean rain;
+    static final class WeatherReading {
+        final double temperatureC;
+        final String weatherMain;
+        final String description;
+        final boolean rain;
         private final double rainMmLastHour;
-        private final boolean freezing;
-        private final boolean adverse;
+        final boolean freezing;
+        final boolean adverse;
         private final String reason;
-        private final String observedAt;
+        final String observedAt;
 
         private WeatherReading(double temperatureC, String weatherMain, String description,
                                boolean rain, double rainMmLastHour, boolean freezing,

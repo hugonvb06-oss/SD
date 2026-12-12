@@ -18,6 +18,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -84,6 +85,12 @@ public final class ApiCentral {
                     + "temperatura REAL,"
                     + "lluvia INTEGER NOT NULL DEFAULT 0,"
                     + "actualizado TEXT)");
+            s.execute("DELETE FROM AlertaClima AS anterior WHERE EXISTS (SELECT 1 FROM AlertaClima AS reciente "
+                    + "WHERE anterior.ciudad = reciente.ciudad COLLATE NOCASE "
+                    + "AND (coalesce(reciente.actualizado, '') > coalesce(anterior.actualizado, '') "
+                    + "OR (coalesce(reciente.actualizado, '') = coalesce(anterior.actualizado, '') "
+                    + "AND reciente.rowid > anterior.rowid)))");
+            s.execute("CREATE UNIQUE INDEX IF NOT EXISTS alerta_ciudad_nocase ON AlertaClima(ciudad COLLATE NOCASE)");
             s.execute("CREATE TABLE IF NOT EXISTS Auditoria ("
                     + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
                     + "fecha_hora TEXT NOT NULL, "
@@ -205,12 +212,18 @@ public final class ApiCentral {
     }
 
     private void alerta(HttpExchange ex) throws IOException {
-        manejar(ex, "PUT", () -> {
+        boolean retirar = "DELETE".equals(ex.getRequestMethod());
+        manejar(ex, retirar ? "DELETE" : "PUT", () -> {
             String cuerpo = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             Map<String, Object> datos = JSON.readValue(cuerpo, TIPO_MAPA);
             String ciudad = texto(datos.get("ciudad"));
             if (ciudad == null || ciudad.trim().isEmpty()) {
                 responder(ex, 400, Map.of("error", "Falta el campo 'ciudad'."));
+                return;
+            }
+            if (retirar) {
+                eliminarClima(ciudad.trim());
+                responder(ex, 200, Map.of("ok", true));
                 return;
             }
             boolean alerta = Boolean.TRUE.equals(datos.get("alerta"));
@@ -343,11 +356,19 @@ public final class ApiCentral {
         return items;
     }
 
+    private synchronized void eliminarClima(String ciudad) throws SQLException {
+        try (PreparedStatement ps = conexion.prepareStatement(
+                "DELETE FROM AlertaClima WHERE ciudad = ? COLLATE NOCASE")) {
+            ps.setString(1, ciudad);
+            ps.executeUpdate();
+        }
+    }
+
     private synchronized void guardarAlerta(String ciudad, boolean alerta, String motivo,
-                                            double temperatura, boolean lluvia) {
+                                            double temperatura, boolean lluvia) throws SQLException {
         String sql = "INSERT INTO AlertaClima (ciudad, alerta, motivo, temperatura, lluvia, actualizado) "
                 + "VALUES (?,?,?,?,?,?) "
-                + "ON CONFLICT(ciudad) DO UPDATE SET alerta=excluded.alerta, motivo=excluded.motivo, "
+                + "ON CONFLICT(ciudad COLLATE NOCASE) DO UPDATE SET ciudad=excluded.ciudad, alerta=excluded.alerta, motivo=excluded.motivo, "
                 + "temperatura=excluded.temperatura, lluvia=excluded.lluvia, actualizado=excluded.actualizado";
         try (PreparedStatement ps = conexion.prepareStatement(sql)) {
             ps.setString(1, ciudad);
@@ -357,8 +378,6 @@ public final class ApiCentral {
             ps.setInt(5, lluvia ? 1 : 0);
             ps.setString(6, Instant.now().toString());
             ps.executeUpdate();
-        } catch (Exception e) {
-            System.err.println("API_Central: error guardando alerta: " + e.getMessage());
         }
     }
 
@@ -410,7 +429,7 @@ public final class ApiCentral {
     // ------------------------------------------------------------------ HTTP (apoyo)
 
     private interface Accion {
-        void ejecutar() throws IOException;
+        void ejecutar() throws IOException, SQLException;
     }
 
     private void manejar(HttpExchange ex, String metodo, Accion accion) throws IOException {

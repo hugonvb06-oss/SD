@@ -1,4 +1,12 @@
 [ {
+  "query" : "Valencia, ES",
+  "name" : "Valencia",
+  "country" : "ES",
+  "state" : "Valencian Community",
+  "latitude" : 39.4697065,
+  "longitude" : -0.3763353,
+  "coordinatesSet" : true
+}, {
   "query" : "Alicante, ES",
   "name" : "Alicante",
   "country" : "ES",

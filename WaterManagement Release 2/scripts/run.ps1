@@ -1,6 +1,6 @@
-param(
+﻿param(
     [Parameter(Mandatory=$true, Position=0)]
-    [ValidateSet("central", "fo", "fo-aws", "ws-mon", "ws-mon-aws", "ws-eng", "api-central", "front")]
+    [ValidateSet("central", "fo", "fo-aws", "ws-mon", "ws-mon-aws", "ws-eng", "wm-w-aws", "api-central", "front")]
     [string]$Module,
     [Parameter(Position=1, ValueFromRemainingArguments)]
     [string[]]$RestArgs = @()
@@ -68,6 +68,35 @@ function Ensure-WsAwsTunnel {
     throw "SSH no abrió los puertos 5000 y 8443 en 30 segundos. Revisa la ventana SSH para ver el error exacto."
 }
 
+function Ensure-WmWAwsTunnel {
+    $weatherReady = Test-LocalPort 8080
+    if ($weatherReady) {
+        $weatherOwner = Get-LocalPortOwner 8080
+        if ($weatherOwner -eq "ssh") {
+            Write-Host "Túnel SSH a API_Central (8080) ya disponible."
+            return
+        }
+        throw "El puerto local 8080 ya está ocupado por '$weatherOwner', no por un túnel SSH. Cierra ese servicio y vuelve a ejecutar."
+    }
+    if (-not (Test-Path -LiteralPath $AWS_KEY)) {
+        throw "No encuentro la clave SSH '$AWS_KEY'. Define WM_AWS_SSH_KEY con la ruta correcta."
+    }
+    $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
+    if (-not $ssh) { throw "No encuentro ssh.exe. Activa el cliente OpenSSH de Windows." }
+
+    $argLine = "-N -o ExitOnForwardFailure=yes -i `"$AWS_KEY`" -L 8080:127.0.0.1:8080 ubuntu@$AWS_HOST"
+    $tunnel = Start-Process -FilePath $ssh.Source -ArgumentList $argLine -PassThru -WindowStyle Normal
+    Write-Host "SSH iniciado en otra ventana (PID $($tunnel.Id)); déjala abierta mientras WM_W usa la API de AWS."
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Seconds 1
+        if ($tunnel.HasExited) { throw "SSH terminó con código $($tunnel.ExitCode). Revisa la ventana SSH, la huella del servidor y la clave '$AWS_KEY'." }
+        if (Test-LocalPort 8080) {
+            Write-Host "Túnel listo: localhost:8080 -> API_Central de AWS."
+            return
+        }
+    }
+    throw "SSH no abrió localhost:8080 en 30 segundos. Revisa la ventana SSH para ver el error exacto."
+}
 function Find-Keytool {
     $candidates = @()
     if ($env:JAVA_HOME) { $candidates += (Join-Path $env:JAVA_HOME "bin\keytool.exe") }
@@ -151,7 +180,35 @@ switch ($Module) {
         $javaArgs = @("-cp", "$ROOT\WM_WS\bin", "WM_WS_E") + $RestArgs
         & $java @javaArgs
     }
-    "api-central" {
+    "wm-w-aws" {
+        $wmWDir = Join-Path $ROOT "WM_W"
+        $jarPath = Join-Path $wmWDir "target\wm-weather-1.0.0.jar"
+        $pomPath = Join-Path $wmWDir "pom.xml"
+        $sourceDir = Join-Path $wmWDir "src"
+        $needsBuild = -not (Test-Path -LiteralPath $jarPath)
+        if (-not $needsBuild) {
+            $jarTime = (Get-Item -LiteralPath $jarPath).LastWriteTimeUtc
+            $newerSource = Get-ChildItem -LiteralPath $sourceDir -File -Recurse | Where-Object { $_.LastWriteTimeUtc -gt $jarTime } | Select-Object -First 1
+            if ($newerSource) { $needsBuild = $true }
+            if ((Get-Item -LiteralPath $pomPath).LastWriteTimeUtc -gt $jarTime) { $needsBuild = $true }
+        }
+        if ($needsBuild) {
+            $maven = Get-Command mvn.cmd, mvn -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $maven) { throw "WM_W necesita compilarse, pero no encuentro Maven. Instala Maven y vuelve a ejecutar." }
+            Write-Host "Compilando WM_W con Maven..."
+            & $maven.Source -B -f $pomPath package
+            if ($LASTEXITCODE -ne 0) { throw "Maven no pudo compilar WM_W (código $LASTEXITCODE)." }
+        }
+        if (-not (Test-Path -LiteralPath $jarPath)) { throw "No encuentro el ejecutable de WM_W: $jarPath" }
+
+        Ensure-WmWAwsTunnel
+        $env:WM_API_CENTRAL_URL = "http://localhost:8080"
+        $env:WM_W_CITIES_FILE = Join-Path $wmWDir "config\cities.json"
+        $env:WM_OPENWEATHER_KEY_FILE = Join-Path $wmWDir "config\openweather.key"
+        Write-Host "API_Central: $env:WM_API_CENTRAL_URL (túnel a AWS)"
+        Write-Host "Abriendo WM_W. Configura la clave de OpenWeather y las ciudades desde su ventana."
+        & $java -jar $jarPath
+    }    "api-central" {
         # api-central [puerto] [rutaBD]
         $puerto = if ($RestArgs.Count -ge 1) { $RestArgs[0] } else { "8080" }
         $bd = if ($RestArgs.Count -ge 2) { $RestArgs[1] } else { "$ROOT\database\watermanagement.db" }
