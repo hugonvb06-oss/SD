@@ -46,6 +46,7 @@ public final class WM_WS_E {
     private volatile boolean sinRespuesta;
     private volatile Socket socketActual;
     private volatile String claveSimetrica = "";
+    private volatile boolean errorClaveCentral;
 
     private boolean bloqueada;
     private Riego activo;
@@ -252,7 +253,13 @@ public final class WM_WS_E {
 
     private void ejecutarComando(String comando) {
         if ("CENTRAL_KEY_ERROR".equals(comando)) {
-            System.err.println("[SEGURIDAD] Mensajes con WM_Central no comprensibles: clave incorrecta.");
+            errorClaveCentral = true;
+            System.err.println("[SEGURIDAD] Incidencia de cifrado con WM_Central: clave simétrica no válida.");
+            return;
+        }
+        if ("CENTRAL_KEY_OK".equals(comando)) {
+            errorClaveCentral = false;
+            System.out.println("[SEGURIDAD] Canal con WM_Central recuperado; claves simétricas sincronizadas.");
             return;
         }
         String[] p = comando.split("\\|", -1);
@@ -458,7 +465,7 @@ public final class WM_WS_E {
             return new VistaMotor(idWs, ubicacion, caudalNominal, monitorConectado, averia,
                     sinRespuesta, bloqueada, estado, totalLitros, servicio, segundos,
                     operario, idSolicitud, pendiente == null ? null : pendiente.idSolicitud,
-                    claveSimetrica != null && !claveSimetrica.isEmpty());
+                    claveSimetrica != null && !claveSimetrica.isEmpty(), errorClaveCentral);
         }
     }
 
@@ -615,12 +622,13 @@ public final class WM_WS_E {
         public final String idSolicitud;
         public final String idSolicitudPendiente;
         public final boolean cifradoActivo;
+        public final boolean errorClaveCentral;
 
         VistaMotor(int idWs, String ubicacion, double caudalNominal, boolean monitorConectado,
                    boolean averia, boolean sinRespuesta, boolean bloqueada, String estado,
                    double litrosTotales, double litrosServicio, long segundos,
                    int idOperario, String idSolicitud, String idSolicitudPendiente,
-                   boolean cifradoActivo) {
+                   boolean cifradoActivo, boolean errorClaveCentral) {
             this.idWs = idWs;
             this.ubicacion = ubicacion;
             this.caudalNominal = caudalNominal;
@@ -636,6 +644,7 @@ public final class WM_WS_E {
             this.idSolicitud = idSolicitud;
             this.idSolicitudPendiente = idSolicitudPendiente;
             this.cifradoActivo = cifradoActivo;
+            this.errorClaveCentral = errorClaveCentral;
         }
     }
 

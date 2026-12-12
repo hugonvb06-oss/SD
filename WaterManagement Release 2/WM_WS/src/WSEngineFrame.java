@@ -208,13 +208,18 @@ final class WSEngineFrame extends JFrame {
         etiquetaEnlace.setText("MONITOR: " + (vista.monitorConectado ? "conectado" : "desconectado")
                 + "   ·   Cifrado: " + (vista.cifradoActivo ? "AES-256-GCM" : "en espera")
                 + "   ·   KO: " + (vista.averia ? "SÍ" : "no")
-                + "   ·   Sin respuesta: " + (vista.sinRespuesta ? "SÍ" : "no"));
-        etiquetaEnlace.setForeground(vista.monitorConectado && !vista.averia && !vista.sinRespuesta
-                ? new Color(0xC8E6C9) : new Color(0xFFCDD2));
+                + "   ·   Sin respuesta: " + (vista.sinRespuesta ? "SÍ" : "no")
+                + (vista.errorClaveCentral ? "   ·   CLAVE CENTRAL: ERROR" : ""));
+        etiquetaEnlace.setForeground(vista.errorClaveCentral ? ROJO
+                : (vista.monitorConectado && !vista.averia && !vista.sinRespuesta
+                    ? new Color(0xC8E6C9) : new Color(0xFFCDD2)));
 
         botonAveria.setText(vista.averia ? "Resolver avería KO" : "Simular avería KO");
         botonSinRespuesta.setText(vista.sinRespuesta ? "Restablecer respuesta" : "Motor sin respuesta");
-        etiquetaMensaje.setText("Volumen persistido en disco; canal cifrado con clave simétrica de la WS.");
+        etiquetaMensaje.setText(vista.errorClaveCentral
+                ? "INCIDENCIA DE SEGURIDAD: clave simétrica distinta de WM_Central; esperando resincronización."
+                : "Volumen persistido en disco; canal cifrado con clave simétrica de la WS.");
+        etiquetaMensaje.setForeground(vista.errorClaveCentral ? ROJO : ATENUADO);
 
         switch (estado) {
             case "ACTIVADA": tarjeta.setBackground(VERDE); break;

@@ -8,7 +8,7 @@
 
 ## Componentes y comunicaciones de la Release 2
 
-Registry entrega por HTTPS la credencial de cada estación. SQLite conserva su hash y la fecha de caducidad. La Central valida el alta y el token antes de entregar una clave de sesión propia de la estación. El canal usa AES-GCM para que el receptor pueda detectar cambios en el mensaje además de proteger su contenido. La revocación desde Central desactiva la estación hasta que el monitor solicita autenticarse de nuevo. El monitor valida el certificado del Registry mediante el almacén de confianza instalado en el PC 2.
+Registry entrega por HTTPS la credencial de cada estación. SQLite conserva su hash y la fecha de caducidad. La Central valida el alta y el token antes de entregar una clave de sesión propia de la estación. El canal usa AES-GCM para que el receptor pueda detectar cambios en el mensaje además de proteger su contenido. La revocación desde Central desactiva la estación hasta que el monitor solicita autenticarse de nuevo. Si una clave simétrica deja de coincidir, WM_WS_E muestra la incidencia; la Central la registra en auditoría y el Front y la interfaz de Central permiten consultarla. Al recuperar la autenticación, se negocia una nueva clave y el enlace vuelve a operar. El monitor valida el certificado del Registry mediante el almacén de confianza instalado en el PC 2.
 
 La oficina meteorológica consulta OpenWeather cada cuatro segundos y puede cambiar de ciudad desde el menú. Envía alertas y cancelaciones por PUT a API Central. La Central aplica el bloqueo a las estaciones de la localidad afectada y espera al fin de un riego en curso. El Front consulta el resumen REST, incluida la auditoría. Los operarios intercambian solicitudes y resultados con Central mediante Kafka.
 

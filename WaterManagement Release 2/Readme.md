@@ -9,6 +9,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 :: PC1 — operario de campo y control meteorológico
 powershell -ExecutionPolicy Bypass -File scripts\run.ps1 fo-aws 23
 powershell -ExecutionPolicy Bypass -File scripts\run.ps1 wm-w-aws
+powershell -ExecutionPolicy Bypass -File scripts\run.ps1 central-vnc 5901
 
 :: PC2 — motor y monitor de la estación
 powershell -ExecutionPolicy Bypass -File scripts\run.ps1 ws-eng localhost 16000 state

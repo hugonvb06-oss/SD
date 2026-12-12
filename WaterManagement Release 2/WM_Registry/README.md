@@ -4,10 +4,11 @@ Servicio REST HTTPS para alta, baja, consulta y autenticacion de estaciones WS.
 
 ## Endpoints
 
-- `PUT /api/registry/ws/{id}` JSON: `{"location":"Jardin central"}`. Registra o actualiza la estacion y devuelve una credencial aleatoria. La credencial se devuelve solo en esta respuesta.
-- `GET /api/registry/ws/{id}`. Consulta los datos del registro, sin exponer la credencial.
-- `POST /api/registry/ws/{id}/authenticate` JSON: `{"credential":"..."}`. Comprueba la credencial.
-- `DELETE /api/registry/ws/{id}`. Da de baja la estacion e invalida su credencial.
+- `PUT /api/registry/ws/{id}` JSON: `{"location":"Jardin central"}`. Permite el alta inicial; para renovar/actualizar una estación activa requiere `Authorization: Bearer <credencial actual>`. Devuelve la nueva credencial una sola vez; nunca devuelve su hash.
+- `GET /api/registry/ws/{id}`. Consulta los datos del registro; requiere `Authorization: Bearer <credencial>` de esa estación.
+- `GET /api/registry/ws`. Lista estaciones y requiere `Authorization: Bearer <credencial>` junto a `X-WS-ID: <id>` para comprobar al cliente.
+- `POST /api/registry/ws/{id}/authenticate` JSON: `{"credential":"..."}`. Comprueba la credencial y responde `200` o `401`.
+- `DELETE /api/registry/ws/{id}`. Da de baja la estación e invalida su credencial; requiere `Authorization: Bearer <credencial>` válida.
 
 ## Dependencias e integracion
 

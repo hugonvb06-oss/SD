@@ -197,6 +197,11 @@ public final class WM_Registry {
 
                 if (parts.length == 4) {
                     if (!"GET".equals(method)) { methodNotAllowed(exchange, "GET"); return; }
+                    int credentialWsId = parseCredentialWsId(exchange);
+                    if (credentialWsId <= 0 || store.autenticar(credentialWsId, bearer(exchange)) != null) {
+                        send(exchange, 403, error("Se requiere una credencial válida de WS (Bearer y X-WS-ID)."));
+                        return;
+                    }
                     send(exchange, 200, store.listar());
                     return;
                 }
@@ -262,7 +267,7 @@ public final class WM_Registry {
                     response.put("wsId", wsId);
                     response.put("location", location.trim());
                     response.put("credential", credential);
-                    response.put("credentialHash", credentialHash);
+
                     response.put("expiresAt", expira);
                     response.put("message", "Guarde esta credencial: solo se devuelve durante el alta y caduca en " + expira);
                     send(exchange, 201, response);
@@ -270,6 +275,10 @@ public final class WM_Registry {
                 }
 
                 if ("GET".equals(method)) {
+                    if (store.autenticar(wsId, bearer(exchange)) != null) {
+                        send(exchange, 403, error("Credencial no válida."));
+                        return;
+                    }
                     Map<String, Object> ws = store.consultar(wsId);
                     if (ws == null) { send(exchange, 404, error("WS no registrada")); return; }
                     send(exchange, 200, ws);
@@ -313,10 +322,21 @@ public final class WM_Registry {
             return header != null && header.startsWith("Bearer ") ? header.substring(7) : "";
         }
 
+        private static int parseCredentialWsId(HttpExchange exchange) {
+            String header = exchange.getRequestHeaders().getFirst("X-WS-ID");
+            if (header == null) return -1;
+            try {
+                int id = Integer.parseInt(header.trim());
+                return id > 0 ? id : -1;
+            } catch (NumberFormatException e) {
+                return -1;
+            }
+        }
+
         private static void cors(HttpExchange exchange) {
             exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
             exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, OPTIONS");
-            exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
+            exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-WS-ID");
         }
 
         private static Map<String, Object> readJson(HttpExchange exchange) throws IOException {

@@ -6272,6 +6272,11 @@ public final class WM_Registry {
 
                 if (parts.length == 4) {
                     if (!"GET".equals(method)) { methodNotAllowed(exchange, "GET"); return; }
+                    int credentialWsId = parseCredentialWsId(exchange);
+                    if (credentialWsId <= 0 || store.autenticar(credentialWsId, bearer(exchange)) != null) {
+                        send(exchange, 403, error("Se requiere una credencial válida de WS (Bearer y X-WS-ID)."));
+                        return;
+                    }
                     send(exchange, 200, store.listar());
                     return;
                 }
@@ -6337,7 +6342,7 @@ public final class WM_Registry {
                     response.put("wsId", wsId);
                     response.put("location", location.trim());
                     response.put("credential", credential);
-                    response.put("credentialHash", credentialHash);
+
                     response.put("expiresAt", expira);
                     response.put("message", "Guarde esta credencial: solo se devuelve durante el alta y caduca en " + expira);
                     send(exchange, 201, response);
@@ -6345,6 +6350,10 @@ public final class WM_Registry {
                 }
 
                 if ("GET".equals(method)) {
+                    if (store.autenticar(wsId, bearer(exchange)) != null) {
+                        send(exchange, 403, error("Credencial no válida."));
+                        return;
+                    }
                     Map<String, Object> ws = store.consultar(wsId);
                     if (ws == null) { send(exchange, 404, error("WS no registrada")); return; }
                     send(exchange, 200, ws);
@@ -6388,10 +6397,21 @@ public final class WM_Registry {
             return header != null && header.startsWith("Bearer ") ? header.substring(7) : "";
         }
 
+        private static int parseCredentialWsId(HttpExchange exchange) {
+            String header = exchange.getRequestHeaders().getFirst("X-WS-ID");
+            if (header == null) return -1;
+            try {
+                int id = Integer.parseInt(header.trim());
+                return id > 0 ? id : -1;
+            } catch (NumberFormatException e) {
+                return -1;
+            }
+        }
+
         private static void cors(HttpExchange exchange) {
             exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
             exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, OPTIONS");
-            exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
+            exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-WS-ID");
         }
 
         private static Map<String, Object> readJson(HttpExchange exchange) throws IOException {
@@ -7657,6 +7677,7 @@ public final class WM_WS_E {
     private volatile boolean sinRespuesta;
     private volatile Socket socketActual;
     private volatile String claveSimetrica = "";
+    private volatile boolean errorClaveCentral;
 
     private boolean bloqueada;
     private Riego activo;
@@ -7863,7 +7884,13 @@ public final class WM_WS_E {
 
     private void ejecutarComando(String comando) {
         if ("CENTRAL_KEY_ERROR".equals(comando)) {
-            System.err.println("[SEGURIDAD] Mensajes con WM_Central no comprensibles: clave incorrecta.");
+            errorClaveCentral = true;
+            System.err.println("[SEGURIDAD] Incidencia de cifrado con WM_Central: clave simétrica no válida.");
+            return;
+        }
+        if ("CENTRAL_KEY_OK".equals(comando)) {
+            errorClaveCentral = false;
+            System.out.println("[SEGURIDAD] Canal con WM_Central recuperado; claves simétricas sincronizadas.");
             return;
         }
         String[] p = comando.split("\\|", -1);
@@ -8069,7 +8096,7 @@ public final class WM_WS_E {
             return new VistaMotor(idWs, ubicacion, caudalNominal, monitorConectado, averia,
                     sinRespuesta, bloqueada, estado, totalLitros, servicio, segundos,
                     operario, idSolicitud, pendiente == null ? null : pendiente.idSolicitud,
-                    claveSimetrica != null && !claveSimetrica.isEmpty());
+                    claveSimetrica != null && !claveSimetrica.isEmpty(), errorClaveCentral);
         }
     }
 
@@ -8226,12 +8253,13 @@ public final class WM_WS_E {
         public final String idSolicitud;
         public final String idSolicitudPendiente;
         public final boolean cifradoActivo;
+        public final boolean errorClaveCentral;
 
         VistaMotor(int idWs, String ubicacion, double caudalNominal, boolean monitorConectado,
                    boolean averia, boolean sinRespuesta, boolean bloqueada, String estado,
                    double litrosTotales, double litrosServicio, long segundos,
                    int idOperario, String idSolicitud, String idSolicitudPendiente,
-                   boolean cifradoActivo) {
+                   boolean cifradoActivo, boolean errorClaveCentral) {
             this.idWs = idWs;
             this.ubicacion = ubicacion;
             this.caudalNominal = caudalNominal;
@@ -8247,6 +8275,7 @@ public final class WM_WS_E {
             this.idSolicitud = idSolicitud;
             this.idSolicitudPendiente = idSolicitudPendiente;
             this.cifradoActivo = cifradoActivo;
+            this.errorClaveCentral = errorClaveCentral;
         }
     }
 
@@ -8283,7 +8312,6 @@ public final class WM_WS_E {
     }
 }
 ```
-
 ## WM_WS/src/WM_WS_M.java
 
 ```java
@@ -8657,6 +8685,7 @@ public final class WM_WS_M {
             requiereReautenticacion = false;
             ultimoEstadoCentral = "";
             motor.actualizarClaveSimetrica(nuevaClaveSimetrica);
+            motor.encolarComando("CENTRAL_KEY_OK");
             mensajeSeguridad = "Autenticada · Clave AES-256 activa (" + acortarToken(nuevaClaveSimetrica) + ")";
             System.out.println("[CENTRAL] Sesión autenticada y clave simétrica recibida para WS " + idWs + ".");
             return true;
@@ -9370,7 +9399,6 @@ public final class WM_WS_M {
     }
 }
 ```
-
 ## WM_WS/src/WSEngineFrame.java
 
 ```java
@@ -9584,13 +9612,18 @@ final class WSEngineFrame extends JFrame {
         etiquetaEnlace.setText("MONITOR: " + (vista.monitorConectado ? "conectado" : "desconectado")
                 + "   ·   Cifrado: " + (vista.cifradoActivo ? "AES-256-GCM" : "en espera")
                 + "   ·   KO: " + (vista.averia ? "SÍ" : "no")
-                + "   ·   Sin respuesta: " + (vista.sinRespuesta ? "SÍ" : "no"));
-        etiquetaEnlace.setForeground(vista.monitorConectado && !vista.averia && !vista.sinRespuesta
-                ? new Color(0xC8E6C9) : new Color(0xFFCDD2));
+                + "   ·   Sin respuesta: " + (vista.sinRespuesta ? "SÍ" : "no")
+                + (vista.errorClaveCentral ? "   ·   CLAVE CENTRAL: ERROR" : ""));
+        etiquetaEnlace.setForeground(vista.errorClaveCentral ? ROJO
+                : (vista.monitorConectado && !vista.averia && !vista.sinRespuesta
+                    ? new Color(0xC8E6C9) : new Color(0xFFCDD2)));
 
         botonAveria.setText(vista.averia ? "Resolver avería KO" : "Simular avería KO");
         botonSinRespuesta.setText(vista.sinRespuesta ? "Restablecer respuesta" : "Motor sin respuesta");
-        etiquetaMensaje.setText("Volumen persistido en disco; canal cifrado con clave simétrica de la WS.");
+        etiquetaMensaje.setText(vista.errorClaveCentral
+                ? "INCIDENCIA DE SEGURIDAD: clave simétrica distinta de WM_Central; esperando resincronización."
+                : "Volumen persistido en disco; canal cifrado con clave simétrica de la WS.");
+        etiquetaMensaje.setForeground(vista.errorClaveCentral ? ROJO : ATENUADO);
 
         switch (estado) {
             case "ACTIVADA": tarjeta.setBackground(VERDE); break;
@@ -9617,7 +9650,6 @@ final class WSEngineFrame extends JFrame {
     }
 }
 ```
-
 ## WM_WS/src/WSMonitorFrame.java
 
 ```java

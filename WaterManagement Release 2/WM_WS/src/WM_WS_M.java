@@ -368,6 +368,7 @@ public final class WM_WS_M {
             requiereReautenticacion = false;
             ultimoEstadoCentral = "";
             motor.actualizarClaveSimetrica(nuevaClaveSimetrica);
+            motor.encolarComando("CENTRAL_KEY_OK");
             mensajeSeguridad = "Autenticada · Clave AES-256 activa (" + acortarToken(nuevaClaveSimetrica) + ")";
             System.out.println("[CENTRAL] Sesión autenticada y clave simétrica recibida para WS " + idWs + ".");
             return true;

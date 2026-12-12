@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Mandatory=$true, Position=0)]
-    [ValidateSet("central", "fo", "fo-aws", "ws-mon", "ws-mon-aws", "ws-eng", "wm-w-aws", "api-central", "front")]
+    [ValidateSet("central", "central-vnc", "fo", "fo-aws", "ws-mon", "ws-mon-aws", "ws-eng", "wm-w-aws", "api-central", "front")]
     [string]$Module,
     [Parameter(Position=1, ValueFromRemainingArguments)]
     [string[]]$RestArgs = @()
@@ -149,6 +149,20 @@ function Configure-RegistryTrust {
 }
 
 switch ($Module) {
+    "central-vnc" {
+        $port = 5901
+        if ($RestArgs.Count -gt 1 -or ($RestArgs.Count -eq 1 -and
+                (-not [int]::TryParse($RestArgs[0], [ref]$port) -or $port -lt 1 -or $port -gt 65535))) {
+            throw "Uso: central-vnc [puerto local entre 1 y 65535]"
+        }
+        if (-not (Test-Path -LiteralPath $AWS_KEY -PathType Leaf)) {
+            throw "No encuentro la clave SSH '$AWS_KEY'. Define WM_AWS_SSH_KEY con la ruta correcta."
+        }
+        $ssh = Get-Command ssh.exe -ErrorAction Stop
+        Write-Host "Conecta TigerVNC a localhost::$port y deja esta consola abierta."
+        & $ssh.Source -N -L "${port}:localhost:5901" -i $AWS_KEY "ubuntu@$AWS_HOST"
+        if ($LASTEXITCODE -ne 0) { throw "SSH terminó con código $LASTEXITCODE." }
+    }
     "central" {
         $javaArgs = @("-cp", "$ROOT\WM_Central\out;$CP", "ServidorCentral") + $RestArgs
         & $java @javaArgs
