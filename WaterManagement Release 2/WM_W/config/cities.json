@@ -14,4 +14,20 @@
   "latitude" : 38.3436365,
   "longitude" : -0.4881708,
   "coordinatesSet" : true
+}, {
+  "query" : "Madrid, ES",
+  "name" : "Madrid",
+  "country" : "ES",
+  "state" : "Community of Madrid",
+  "latitude" : 40.4167047,
+  "longitude" : -3.7035825,
+  "coordinatesSet" : true
+}, {
+  "query" : "Albacete, ES",
+  "name" : "Albacete",
+  "country" : "ES",
+  "state" : "Castile-La Mancha",
+  "latitude" : 38.9950921,
+  "longitude" : -1.8559154,
+  "coordinatesSet" : true
 } ]
