@@ -26,7 +26,7 @@ En un PC nuevo, instala [Docker Desktop](https://www.docker.com/products/docker-
 
 En Docker Desktop, la opción **Settings → Resources → Network → Enable host networking → Apply & restart** está disponible en Docker Desktop 4.34 o posterior. Según la [documentación de Docker](https://docs.docker.com/desktop/settings-and-maintenance/settings/), habilita el acceso a servicios del host para contenedores que usan `--network host`. Los scripts de esta práctica usan la red `wm-lab-net` y `host.docker.internal`, por lo que este ajuste no es necesario para ejecutarlos; no cambies el modo de red de los comandos.
 
-Cada equipo construye sus imágenes localmente una vez, y de nuevo cuando cambie el código. En el PC que ejecuta WM_W, configura la clave de OpenWeather en `WM_W/config/openweather.key` o mediante `WM_OPENWEATHER_API_KEY`; ese secreto no se incluye en Git. Los scripts abren los túneles SSH necesarios a AWS. La clave PEM debe estar en `Downloads\watermanagement-key.pem` o indicarse con `WM_AWS_SSH_KEY`.
+Cada equipo construye sus imágenes localmente una vez, y de nuevo cuando cambie el código. El lanzador crea automáticamente la red Docker local `wm-lab-net` cuando hace falta, también en un PC nuevo. En el PC que ejecuta WM_W, configura la clave de OpenWeather en `WM_W/config/openweather.key` o mediante `WM_OPENWEATHER_API_KEY`; ese secreto no se incluye en Git. Los scripts abren los túneles SSH necesarios a AWS. La clave PEM debe estar en `Downloads\watermanagement-key.pem` o indicarse con `WM_AWS_SSH_KEY`.
 
 Abre cada comando de módulo en una ventana de CMD distinta, desde la raíz `WaterManagement Release 2`:
 

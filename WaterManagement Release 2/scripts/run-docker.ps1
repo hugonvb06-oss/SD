@@ -27,10 +27,14 @@ function Require-Image([string]$Image) {
     if ($LASTEXITCODE -ne 0) { throw "No existe $Image. Ejecuta build-docker.ps1 primero." }
 }
 function Ensure-DockerNetwork {
-    & docker network inspect $DOCKER_NETWORK --format '{{.Name}}' 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
+    # No uses `network inspect` para comprobar una red ausente: PowerShell 7 puede
+    # convertir el stderr esperado de Docker en una excepción antes de crearla.
+    $networkNames = @(& docker network ls --format '{{.Name}}')
+    if ($LASTEXITCODE -ne 0) { throw 'No se pudieron consultar las redes Docker.' }
+    if ($networkNames -notcontains $DOCKER_NETWORK) {
         & docker network create $DOCKER_NETWORK | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "No se pudo crear la red Docker $DOCKER_NETWORK." }
+        Write-Host "Red Docker creada: $DOCKER_NETWORK"
     }
 }
 function Require-SSH {
