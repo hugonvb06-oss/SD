@@ -14,6 +14,9 @@ RUN mvn -B -DskipTests package
 FROM eclipse-temurin:21-jre
 
 WORKDIR /app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libx11-6 libxext6 libxrender1 libxtst6 libxi6 libfontconfig1 libfreetype6 \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/wm-fo.jar ./wm-fo.jar
 
 ENV WM_KAFKA_HOST=kafka \

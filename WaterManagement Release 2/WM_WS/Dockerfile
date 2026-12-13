@@ -7,12 +7,15 @@ WORKDIR /app
 COPY WM_WS/src ./src
 RUN mkdir -p bin && javac -encoding UTF-8 -d bin src/*.java
 
-FROM eclipse-temurin:17-jre-alpine
+FROM eclipse-temurin:17-jre
 
 WORKDIR /app
 COPY --from=build /app/bin ./bin
 COPY WM_WS/docker-entrypoint.sh /usr/local/bin/wm-ws-entrypoint.sh
-RUN chmod +x /usr/local/bin/wm-ws-entrypoint.sh
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libx11-6 libxext6 libxrender1 libxtst6 libxi6 libfontconfig1 libfreetype6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && chmod +x /usr/local/bin/wm-ws-entrypoint.sh
 
 # Identidad y destino de la estacion. Se pueden sobreescribir en el despliegue.
 ENV WM_ROLE=both \

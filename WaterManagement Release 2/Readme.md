@@ -20,6 +20,37 @@ Usa un ID de operario registrado (`23` en el ejemplo) y el ID de tu estación (`
 
 **Ventana de WM_Central:** descarga [TigerVNC Viewer](https://sourceforge.net/projects/tigervnc/). Ejecuta `central-vnc 5901` con el comando del bloque anterior, deja la consola abierta y conecta el visor a `localhost::5901`. Si usas otro puerto local, indica ese mismo puerto en el visor.
 
+### Ejecución de Release 2 con Docker
+
+En un PC nuevo, instala [Docker Desktop](https://www.docker.com/products/docker-desktop/) y [VcXsrv / XLaunch](https://sourceforge.net/projects/vcxsrv/files/latest/download). Docker Desktop debe estar iniciado en modo **Linux containers**. Antes de abrir los módulos gráficos, ejecuta XLaunch en modo **Multiple windows**, selecciona **Start no client**, activa TCP y **Disable access control**, y permite VcXsrv en el firewall para redes privadas. No expongas el puerto 6000 a Internet.
+
+En Docker Desktop, la opción **Settings → Resources → Network → Enable host networking → Apply & restart** está disponible en Docker Desktop 4.34 o posterior. Según la [documentación de Docker](https://docs.docker.com/desktop/settings-and-maintenance/settings/), habilita el acceso a servicios del host para contenedores que usan `--network host`. Los scripts de esta práctica usan la red `wm-lab-net` y `host.docker.internal`, por lo que este ajuste no es necesario para ejecutarlos; no cambies el modo de red de los comandos.
+
+Cada equipo construye sus imágenes localmente una vez, y de nuevo cuando cambie el código. En el PC que ejecuta WM_W, configura la clave de OpenWeather en `WM_W/config/openweather.key` o mediante `WM_OPENWEATHER_API_KEY`; ese secreto no se incluye en Git. Los scripts abren los túneles SSH necesarios a AWS. La clave PEM debe estar en `Downloads\watermanagement-key.pem` o indicarse con `WM_AWS_SSH_KEY`.
+
+Abre cada comando de módulo en una ventana de CMD distinta, desde la raíz `WaterManagement Release 2`:
+
+```powershell
+:: PC1 — primera vez en este PC (o tras cambios de código)
+powershell -ExecutionPolicy Bypass -File scripts\build-docker.ps1 pc1
+
+:: PC1 — operario de campo y control meteorológico
+powershell -ExecutionPolicy Bypass -File scripts\run-docker.ps1 fo-aws 23
+powershell -ExecutionPolicy Bypass -File scripts\run-docker.ps1 wm-w-aws
+
+:: PC2 — primera vez en este PC (o tras cambios de código)
+powershell -ExecutionPolicy Bypass -File scripts\build-docker.ps1 pc2
+
+:: PC2 — monitor y motor de la estación (mismo puerto e ID)
+powershell -ExecutionPolicy Bypass -File scripts\run-docker.ps1 ws-mon-aws 16000 localhost 5000 77 "Alicante, ES" 12.0
+powershell -ExecutionPolicy Bypass -File scripts\run-docker.ps1 ws-eng localhost 16000 state
+
+:: Ventana de WM_Central en cualquiera de los PCs (túnel SSH; no es un contenedor local)
+powershell -ExecutionPolicy Bypass -File scripts\run.ps1 central-vnc 5901
+```
+
+Para ver WM_Central, deja abierta la consola `central-vnc` y conecta [TigerVNC Viewer](https://sourceforge.net/projects/tigervnc/) a `localhost::5901`. Para otra estación, cambia el ID `77`, la ubicación y el directorio de estado por valores propios de esa estación.
+
 **Panel web:** [Abrir Water Management](https://13-50-182-141.sslip.io).
 
 ---
@@ -79,9 +110,11 @@ ni un IDE: basta con lanzar el módulo desde la línea de comandos.
   respuesta.
 
 La interfaz y la consola comparten la misma lógica: los botones equivalen a las opciones
-del menú. Si no hay escritorio (Docker, servidores, sesiones sin pantalla) o si se define
-`WM_GUI=false`, el módulo arranca en modo consola/headless con el panel y el menú de
-siempre. Los Dockerfiles y `docker-compose.yml` ya fijan `WM_GUI=false`.
+del menú. Si no hay escritorio o se define `WM_GUI=false`, el módulo arranca en modo
+consola/headless con el panel y el menú de siempre. `docker-compose.yml` mantiene ese modo;
+los lanzadores `run-docker.ps1` habilitan Swing y muestran las ventanas en Windows mediante
+VcXsrv. Para las WS, los dos contenedores comparten una red Docker local: el Engine se conecta
+al alias interno del Monitor en el mismo puerto indicado en los comandos.
 
 ## Protocolo
 
@@ -178,6 +211,39 @@ powershell -ExecutionPolicy Bypass -File scripts\run.ps1 central 5000 localhost 
 ```
 
 ### 3. Despliegue con Docker
+
+Para usar las interfaces Java desde contenedores en Windows, instala VcXsrv y abre XLaunch.
+Selecciona **Multiple windows**, activa TCP y **Disable access control** para que los
+contenedores puedan presentar las ventanas. El lanzador verifica que el servidor X esté
+escuchando antes de iniciar el módulo. Mantén X11 limitado al equipo y a la red privada; no
+expongas el puerto 6000 a Internet. Docker Desktop debe estar en modo Linux containers. Los
+túneles AWS necesarios se abren desde el propio lanzador.
+
+En ambos equipos, desde la raíz de `WaterManagement Release 2`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-docker.ps1 all
+```
+
+En PC1, abre cada módulo en una ventana distinta:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\run-docker.ps1 fo-aws 23
+powershell -ExecutionPolicy Bypass -File scripts\run-docker.ps1 wm-w-aws
+```
+
+En PC2, inicia primero el monitor y después el motor, usando el mismo puerto e ID de estación:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\run-docker.ps1 ws-mon-aws 16000 localhost 5000 77 "Alicante, ES" 12.0
+powershell -ExecutionPolicy Bypass -File scripts\run-docker.ps1 ws-eng localhost 16000 state
+```
+
+El lanzador del Monitor renueva automáticamente en WM_Registry una credencial caducada si
+Central responde `TOKEN_CADUCADO`; la clave nueva queda guardada en el estado local de Docker.
+
+El lanzador Docker guarda los datos locales de estado y credenciales bajo `%LOCALAPPDATA%\WaterManagementDocker`.
+El script `run.ps1` y los comandos Java de la sección anterior siguen disponibles para las pruebas sin Docker.
 
 ```bash
 cd WaterManagement

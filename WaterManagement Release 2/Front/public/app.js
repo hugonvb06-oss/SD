@@ -10,6 +10,11 @@ if (apiOrigin.port === '3000') apiOrigin.port = '8080';
 const API_BASE = params.get('api') || window.API_BASE || apiOrigin.origin;
 
 const INTERVALO_MS = 3000;
+const formateadorFechaHora = new Intl.DateTimeFormat('es-ES', {
+  timeZone: 'Europe/Madrid',
+  dateStyle: 'medium',
+  timeStyle: 'medium',
+});
 
 const ETIQUETAS_ESTADO = {
   ACTIVADA: 'Available',
@@ -23,6 +28,13 @@ function escapar(texto) {
   const div = document.createElement('div');
   div.textContent = texto == null ? '' : String(texto);
   return div.innerHTML;
+}
+
+function formatearFechaHora(valor) {
+  if (!valor) return '—';
+  const fecha = new Date(valor);
+  if (Number.isNaN(fecha.getTime())) return String(valor);
+  return formateadorFechaHora.format(fecha);
 }
 
 function pintarEstadoConexion(ok, mensaje) {
@@ -65,7 +77,7 @@ function pintarEstaciones(estaciones) {
         <div class="meta">Volumen: ${litros} L</div>
         <div class="meta">Registry: ${registrada ? 'alta' : 'no registrada'} · Clave: ${claveRevocada ? 'revocada' : ws.claveActiva ? 'activa' : 'sin clave'}</div>
         <div class="meta">Clima: ${alertaClima ? 'ALERTA' : 'OK'}${motivoClima ? ' · ' + escapar(motivoClima) : ''}</div>
-        <div class="meta">Última conexión: ${escapar(ws.ultimaConexion) || '—'}</div>
+        <div class="meta">Última conexión: ${escapar(formatearFechaHora(ws.ultimaConexion))}</div>
       </div>`;
   }).join('');
 }
@@ -126,7 +138,7 @@ function pintarAuditoria(eventos) {
   }
   cuerpo.innerHTML = eventos.map((ev) => `
     <tr>
-      <td>${escapar(ev.fechaHora)}</td>
+      <td>${escapar(formatearFechaHora(ev.fechaHora))}</td>
       <td>${escapar(ev.actor)}</td>
       <td>${escapar(ev.ipOrigen)}</td>
       <td>${escapar(ev.accion)}</td>
